@@ -23,82 +23,331 @@ import type { FunctionReference } from "convex/server";
  */
 export type ComponentApi<Name extends string | undefined = string | undefined> =
   {
-    packageRegistry: {
-      createPlaceholder: FunctionReference<
-        "action",
+    connection: {
+      allow: FunctionReference<
+        "mutation",
         "internal",
         {
-          account: {
-            secondFactor: { secret: string; type: "totp" };
-            token: string;
-          };
-          packageName: string;
+          connection: string;
+          grants: Array<{
+            immutableId?: string;
+            instance: string;
+            permission: string;
+            resourceType: string;
+          }>;
+          holder: string;
+          organization: string;
         },
-        | { status: "created"; version: string }
-        | { status: "alreadyExists" }
-        | { status: "maintainedByAnotherAccount" },
+        null,
         Name
       >;
-      listTrustedPublishers: FunctionReference<
+      connect: FunctionReference<
+        "action",
+        "internal",
+        { blob: string; organization: string; reach: Array<string> },
+        | {
+            account: { id: string; name: string };
+            connection: string;
+            previousNotEnded?: string;
+            status: "connected";
+          }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      disconnect: FunctionReference<
         "action",
         "internal",
         {
-          account: {
-            secondFactor: { secret: string; type: "totp" };
-            token: string;
-          };
-          packageName: string;
+          connection: string;
+          forgetUnreadable?: boolean;
+          organization: string;
         },
-        Array<{
-          claims: {
-            environment?: string;
-            provider: "github";
-            repository: { name: string; owner: string };
-            workflowFile: string;
+        | { notEnded?: string; status: "disconnected" }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      issue: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          grant: {
+            immutableId?: string;
+            instance: string;
+            permission: string;
+            resourceType: string;
           };
+          job: {
+            environment: string | null;
+            idToken: string | null;
+            repository: { id: string; name: string; owner: string };
+            step: "context" | "build" | "deploy";
+          };
+        },
+        | {
+            expiresAt: number | null;
+            status: "issued";
+            variables: Record<string, string>;
+          }
+        | { reason: string; status: "unavailable" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      ofOrganization: FunctionReference<
+        "query",
+        "internal",
+        { organization: string },
+        { connection: string; status: "connected" } | { status: "missing" },
+        Name
+      >;
+      status: FunctionReference<
+        "query",
+        "internal",
+        { connection: string; organization: string },
+        | {
+            account: { id: string; name: string };
+            expiresAt: number | null;
+            status: "connected";
+          }
+        | { status: "missing" },
+        Name
+      >;
+      types: FunctionReference<
+        "query",
+        "internal",
+        {},
+        Array<{ permissions: Array<string>; provider: string; type: string }>,
+        Name
+      >;
+    };
+    organizations: {
+      create: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          spec: { name: string };
+        },
+        | { resource: { id: string; name: string }; status: "ready" }
+        | { retryAfterSeconds: number; status: "inProgress" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      get: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
           id: string;
-          status: "validated" | "unvalidated";
-        }>,
+        },
+        | { resource: { id: string; name: string }; status: "found" }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
         Name
       >;
-      packageExists: FunctionReference<
+      list: FunctionReference<
         "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          parent: {};
+        },
+        | { resources: Array<{ id: string; name: string }>; status: "listed" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      remove: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+        },
+        | { status: "removed" }
+        | { status: "missing" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      update: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          changes: {};
+          connection: string;
+          id: string;
+        },
+        | { resource: { id: string; name: string }; status: "ready" }
+        | { retryAfterSeconds: number; status: "inProgress" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" }
+        | { status: "missing" },
+        Name
+      >;
+    };
+    packages: {
+      create: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          spec: {
+            access: "public" | "restricted";
+            name: string;
+            publishers: Array<{
+              environment: string;
+              repository: { name: string; owner: string };
+              workflowFile: string;
+            }>;
+          };
+        },
+        | {
+            resource: {
+              access: "public" | "restricted";
+              id: string;
+              name: string;
+              publishers: Array<{
+                environment: string;
+                repository: { name: string; owner: string };
+                status: "validated" | "unvalidated";
+                workflowFile: string;
+              }>;
+            };
+            status: "ready";
+          }
+        | { retryAfterSeconds: number; status: "inProgress" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      get: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+        },
+        | {
+            resource: {
+              access: "public" | "restricted";
+              id: string;
+              name: string;
+              publishers: Array<{
+                environment: string;
+                repository: { name: string; owner: string };
+                status: "validated" | "unvalidated";
+                workflowFile: string;
+              }>;
+            };
+            status: "found";
+          }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      list: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          parent: { scope: string };
+        },
+        | {
+            resources: Array<{
+              access: "public" | "restricted";
+              id: string;
+              name: string;
+              publishers: Array<{
+                environment: string;
+                repository: { name: string; owner: string };
+                status: "validated" | "unvalidated";
+                workflowFile: string;
+              }>;
+            }>;
+            status: "listed";
+          }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      remove: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          connection: string;
+          id: string;
+        },
+        | { status: "removed" }
+        | { status: "missing" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      update: FunctionReference<
+        "action",
+        "internal",
+        {
+          caller: { holder: string; organization: string };
+          changes: {
+            access?: "public" | "restricted";
+            publishers?: Array<{
+              environment: string;
+              repository: { name: string; owner: string };
+              workflowFile: string;
+            }>;
+          };
+          connection: string;
+          id: string;
+        },
+        | {
+            resource: {
+              access: "public" | "restricted";
+              id: string;
+              name: string;
+              publishers: Array<{
+                environment: string;
+                repository: { name: string; owner: string };
+                status: "validated" | "unvalidated";
+                workflowFile: string;
+              }>;
+            };
+            status: "ready";
+          }
+        | { retryAfterSeconds: number; status: "inProgress" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" }
+        | { status: "missing" },
+        Name
+      >;
+    };
+    resource: {
+      instanceId: FunctionReference<
+        "query",
         "internal",
         { packageName: string },
-        boolean,
+        null | string,
         Name
       >;
-      registerTrustedPublisher: FunctionReference<
-        "action",
+      packagesOfCodeRepositories: FunctionReference<
+        "query",
         "internal",
-        {
-          account: {
-            secondFactor: { secret: string; type: "totp" };
-            token: string;
-          };
+        { codeRepositoryIds: Array<string> },
+        Array<{
+          codeRepositoryId: string;
+          lastProvisionedAt: number;
           packageName: string;
-          publisher: {
-            environment?: string;
-            provider: "github";
-            repository: { name: string; owner: string };
-            workflowFile: string;
-          };
-        },
-        { status: "registered" } | { id: string; status: "alreadyRegistered" },
-        Name
-      >;
-      removeTrustedPublisher: FunctionReference<
-        "action",
-        "internal",
-        {
-          account: {
-            secondFactor: { secret: string; type: "totp" };
-            token: string;
-          };
-          id: string;
-          packageName: string;
-        },
-        { status: "removed" } | { status: "notFound" },
+        }>,
         Name
       >;
     };

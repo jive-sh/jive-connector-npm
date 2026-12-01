@@ -1,8 +1,8 @@
 {
   "$schema": "./package.schema.json",
   "name": "jive-connector-package-registry-npm",
-  "description": "A Jive connector to npm: a Convex component that checks packages exist, creates new packages as a person's npm account, and registers trusted publishers, implementing jive-abstract-connector-package-registry's contract.",
-  "version": "0.2.0",
+  "description": "The npm connector: sealed accounts, granted package provisioning, trusted publishers and per-package OIDC publish tokens.",
+  "version": "0.5.0",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -17,15 +17,20 @@
   },
   "dependencies": {
     "effect": "^4.0.0",
-    "fflate": "^0.8.3"
+    "fflate": "^0.8.3",
+    "jive-abstract-connector": "^0.5.1",
+    "jive-abstract-connector-package-registry": "^0.5.1",
+    "jose": "6.2.18",
+    "validate-npm-package-name": "8.0.0"
   },
   "peerDependencies": {
     "convex": "^1.48.0"
   },
   "devDependencies": {
     "@types/bun": "^1.3.14",
+    "@types/validate-npm-package-name": "^4.0.2",
     "convex": "^1.48.0",
-    "jive-abstract-connector-package-registry": "^0.3.0",
+    "convex-test": "0.0.75",
     "typescript": "^5.9.3"
   },
   "jive": {

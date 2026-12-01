@@ -6,3 +6,4 @@ package.schema.json
 .convex
 .env.local
 example/convex/_generated
+codegen/_generated

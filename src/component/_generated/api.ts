@@ -9,13 +9,19 @@
  */
 
 import type * as claims from "../claims.js";
+import type * as connection from "../connection.js";
+import type * as connector from "../connector.js";
+import type * as npm_githubIdToken from "../npm/githubIdToken.js";
 import type * as npm_impl from "../npm/impl.js";
 import type * as npm_interface from "../npm/interface.js";
+import type * as npm_names from "../npm/names.js";
 import type * as npm_tarball from "../npm/tarball.js";
-import type * as packageRegistry from "../packageRegistry.js";
-import type * as secondFactor_impl from "../secondFactor/impl.js";
-import type * as secondFactor_interface from "../secondFactor/interface.js";
-import type * as secondFactor_totp from "../secondFactor/totp.js";
+import type * as organizations from "../organizations.js";
+import type * as packages from "../packages.js";
+import type * as placeholder from "../placeholder.js";
+import type * as publisherPlan from "../publisherPlan.js";
+import type * as resource from "../resource.js";
+import type * as system from "../system.js";
 import type * as validators from "../validators.js";
 
 import type {
@@ -27,13 +33,19 @@ import { anyApi, componentsGeneric } from "convex/server";
 
 const fullApi: ApiFromModules<{
   claims: typeof claims;
+  connection: typeof connection;
+  connector: typeof connector;
+  "npm/githubIdToken": typeof npm_githubIdToken;
   "npm/impl": typeof npm_impl;
   "npm/interface": typeof npm_interface;
+  "npm/names": typeof npm_names;
   "npm/tarball": typeof npm_tarball;
-  packageRegistry: typeof packageRegistry;
-  "secondFactor/impl": typeof secondFactor_impl;
-  "secondFactor/interface": typeof secondFactor_interface;
-  "secondFactor/totp": typeof secondFactor_totp;
+  organizations: typeof organizations;
+  packages: typeof packages;
+  placeholder: typeof placeholder;
+  publisherPlan: typeof publisherPlan;
+  resource: typeof resource;
+  system: typeof system;
   validators: typeof validators;
 }> = anyApi as any;
 

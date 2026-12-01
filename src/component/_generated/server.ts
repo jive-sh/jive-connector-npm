@@ -39,6 +39,8 @@ import type { DataModel } from "./dataModel.js";
 type Env = {
   readonly CONVEX_CLOUD_URL: string;
   readonly CONVEX_SITE_URL: string;
+  readonly CONNECTION_KEY: string | undefined;
+  readonly GITHUB_ACTIONS_JWKS_URL: string | undefined;
   readonly NPM_REGISTRY_URL: string | undefined;
 };
 

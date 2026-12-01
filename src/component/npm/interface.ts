@@ -1,5 +1,4 @@
 import { Context, Data, type Effect, type Option } from "effect";
-import type { SecondFactorUnavailable } from "../secondFactor/interface";
 import type { Account, TrustedPublisher, TrustedPublisherClaims } from "../validators";
 
 /** The registry answered something other than what the operation expects, or could not be reached. */
@@ -18,13 +17,30 @@ export interface AsAccount {
   readonly account: Account;
 }
 
-/** What an account-acting operation can fail with: the registry, or the account's second factor. */
-export type AccountOperationError = RegistryRequestFailed | SecondFactorUnavailable;
+/** Whether anyone can read a package; `restricted` needs a paid npm plan. */
+export type PackageAccess = "public" | "restricted";
+
+/** A write acting as a person's account. npm's second factor is a security key, not a password this write carries. */
+export interface WriteAsAccount extends AsAccount {}
+
+/**
+ * npm wants its security key before this write. `pageUrl` is npm's page (`authUrl` on www.npmjs.com). `resultUrl` is
+ * npm's `doneUrl`. This connector does not answer the key and does not send `npm-otp`. OpenSK answers the prompt
+ * once that key is registered on the npm account, which is part of instantiating the connection.
+ */
+export interface SecondFactorRequired {
+  readonly status: "secondFactorRequired";
+  readonly pageUrl: string;
+  readonly resultUrl: string;
+}
+
+/** A write's result: what it did, or the second factor a person must answer first. */
+export type WriteAnswer<A> = { readonly status: "done"; readonly value: A } | SecondFactorRequired;
 
 /**
  * One npm registry, reached over its HTTP API. It holds no credential: each call that acts as an account brings
- * it. When npm refuses such a call for want of a one-time password, the call is retried once with the account's
- * second factor, so callers never see npm's second-factor challenge.
+ * it. A write npm guards with its security key answers `secondFactorRequired` with npm's own page. A password is
+ * not accepted.
  */
 export interface INpmRegistry {
   /** Whether the registry has any version of the package (404 is no; anything but 200 or 404 fails). */
@@ -34,22 +50,40 @@ export interface INpmRegistry {
   /** The npm username `account`'s token belongs to. */
   username(account: Account): Effect.fn.Return<string, RegistryRequestFailed>;
   /** Publishes `version` of a new package holding only `package.json`, under the `latest` dist-tag. */
-  publishPlaceholder(input: AsAccount & { readonly version: string; readonly description: string }): Effect.fn.Return<
-    void,
-    AccountOperationError
+  publishPlaceholder(input: WriteAsAccount & { readonly version: string; readonly description: string; readonly access: PackageAccess }): Effect.fn.Return<
+    WriteAnswer<void>,
+    RegistryRequestFailed
   >;
   /**
    * The package's GitHub Actions trusted publishers, each `validated` when some version of the package names it as
-   * its publisher; publishers of other providers are left out.
+   * its publisher; publishers of other providers are left out. A read: npm asking for a second factor fails it.
    */
-  listTrustedPublishers(input: AsAccount): Effect.fn.Return<ReadonlyArray<TrustedPublisher>, AccountOperationError>;
+  listTrustedPublishers(input: AsAccount): Effect.fn.Return<ReadonlyArray<TrustedPublisher>, RegistryRequestFailed>;
   /** Adds a trusted publisher allowed to publish the package. */
-  addTrustedPublisher(input: AsAccount & { readonly claims: TrustedPublisherClaims }): Effect.fn.Return<
-    void,
-    AccountOperationError
+  addTrustedPublisher(input: WriteAsAccount & { readonly claims: TrustedPublisherClaims }): Effect.fn.Return<
+    WriteAnswer<void>,
+    RegistryRequestFailed
   >;
   /** Deletes one trusted publisher; false when the registry has no publisher with that id. */
-  removeTrustedPublisher(input: AsAccount & { readonly id: string }): Effect.fn.Return<boolean, AccountOperationError>;
+  removeTrustedPublisher(input: WriteAsAccount & { readonly id: string }): Effect.fn.Return<WriteAnswer<boolean>, RegistryRequestFailed>;
+  access(input: AsAccount): Effect.fn.Return<PackageAccess, RegistryRequestFailed>;
+  /** Makes a package public or restricted. npm guards it with the account's security key. */
+  setAccess(input: WriteAsAccount & { readonly access: PackageAccess }): Effect.fn.Return<WriteAnswer<void>, RegistryRequestFailed>;
+  /** The names of the packages an npm organization has. */
+  packagesOf(input: { readonly organization: string; readonly account: Account }): Effect.fn.Return<ReadonlyArray<string>, RegistryRequestFailed>;
+  organizationExists(input: { readonly organization: string; readonly account: Account }): Effect.fn.Return<boolean, RegistryRequestFailed>;
+  /** Ends the account's own token at npm. One npm no longer knows counts as ended. */
+  endToken(account: Account): Effect.fn.Return<void, RegistryRequestFailed>;
+  /**
+   * Exchanges a job's GitHub ID token for a token that may publish only `packageName`, for about an hour. It acts as no
+   * account: npm decides from the token's own claims and the package's trusted publishers.
+   */
+  exchangeIdToken(input: { readonly packageName: string; readonly idToken: string }): Effect.fn.Return<ExchangeAnswer, RegistryRequestFailed>;
 }
+
+/** npm's answer to an exchange. `noPublisher`: the package doesn't exist, or none of its publishers trusts the job. */
+export type ExchangeAnswer =
+  | { readonly status: "exchanged"; readonly token: string; readonly expiresAt: number }
+  | { readonly status: "noPublisher"; readonly httpStatus: number };
 
 export class NpmRegistry extends Context.Service<NpmRegistry, INpmRegistry>()("NpmRegistry") {}
