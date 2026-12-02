@@ -1,11 +1,12 @@
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
-import { connectionTables } from "jive-abstract-connector";
+import { connectionTables, deviceSignInTable } from "jive-abstract-connector";
 import { publisherAttempt } from "./validators";
 
 // The component's own tables; an installing app cannot read them except through the component's functions.
 export default defineSchema({
   ...connectionTables,
+  deviceSignIns: deviceSignInTable,
 
   /**
    * Each package `packages.create` provisioned. It is bound to the code repository that first provisioned it

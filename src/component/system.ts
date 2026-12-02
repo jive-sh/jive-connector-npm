@@ -1,3 +1,4 @@
+import { endWebSession } from "./npm/webLogin";
 import { Effect, Option, pipe } from "effect";
 import type { ConnectorSystem, SystemCall, SystemFailure } from "jive-abstract-connector";
 import type { packageRegistry } from "jive-abstract-connector-package-registry";
@@ -27,6 +28,7 @@ const NPM_REGISTRY_URL = "https://registry.npmjs.org";
 /** The token the registry calls use. `endable`: Jive got it for this connection alone, so ending it breaks nothing else. */
 export interface NpmToken extends Account {
   readonly endable: boolean;
+  readonly sessionExpiresAt?: number;
 }
 
 /** How long a provisioning's claim on a package lasts before another caller may take it over. */
@@ -243,14 +245,15 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
       const account = parseNpmBlob(blob);
       if (account.token.trim() === "") return yield* Effect.fail({ message: "the npm token is empty" });
       const username = yield* npm.username({ token: account.token });
-      return { credential: { blob: npmBlob(account), expiresAt: null, refreshable: false }, account: { id: username, name: username } };
+      return { credential: { blob: npmBlob(account), expiresAt: account.sessionExpiresAt ?? null, refreshable: false }, account: { id: username, name: username } };
     })), Effect.mapError(() => ({ ...failure("npm could not verify the account"), code: "npmAccount" }))),
 
   /** Ends only a token Jive made for this connection: a token the organization's pipelines also use must outlive it. */
-  end: ({ token }) =>
-    token.endable
-      ? onNpm(Effect.gen(function* () { yield* (yield* NpmRegistry).endToken(token); }))
-      : Effect.void,
+  end: ({ token }) => {
+    if (!token.endable) return Effect.void;
+    if (token.sessionExpiresAt === undefined) return onNpm(Effect.gen(function* () { yield* (yield* NpmRegistry).endToken(token); }));
+    return Effect.flatMap(run(() => endWebSession(token.token, env.NPM_REGISTRY_URL)), (ended) => ended ? Effect.void : Effect.fail(failure("npm could not end the browser session")));
+  },
 
   // npm issues nothing that can be renewed without a person, so no connection of npm says it is refreshable.
   refresh: () => Effect.fail({ ...failure("an npm connection can't be renewed; connect npm again"), code: "notRefreshable" }),

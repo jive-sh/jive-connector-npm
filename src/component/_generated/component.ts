@@ -110,7 +110,9 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "query",
         "internal",
         { organization: string },
-        { connection: string; status: "connected" } | { status: "missing" },
+        | { connection: string; status: "connected" }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
         Name
       >;
       status: FunctionReference<
@@ -130,6 +132,64 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {},
         Array<{ permissions: Array<string>; provider: string; type: string }>,
+        Name
+      >;
+    };
+    deviceSignIn: {
+      poll: FunctionReference<
+        "action",
+        "internal",
+        {
+          organization?: string;
+          owner: string;
+          requestId: string;
+          uses: Array<{ organization: string; reach: Array<string> }>;
+        },
+        | { pollAfterMs: number; status: "pending" }
+        | {
+            account: string;
+            connectionId?: string;
+            previousNotEnded?: string;
+            status: "connected";
+          }
+        | { reason: string; status: "denied" }
+        | { status: "expired" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      present: FunctionReference<
+        "query",
+        "internal",
+        { organization: string; owner: string; requestId: string },
+        {
+          expiresAt: number;
+          pollAfterMs: number;
+          requestId: string;
+          status: "started";
+          userCode: string;
+          verificationUrl: string;
+          verificationUrlComplete?: string;
+        } | null,
+        Name
+      >;
+      start: FunctionReference<
+        "action",
+        "internal",
+        {
+          inputs?: Record<string, string>;
+          organization: string;
+          owner: string;
+        },
+        | {
+            expiresAt: number;
+            pollAfterMs: number;
+            requestId: string;
+            status: "started";
+            userCode: string;
+            verificationUrl: string;
+            verificationUrlComplete?: string;
+          }
+        | { reason: string; status: "refused" },
         Name
       >;
     };

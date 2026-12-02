@@ -23,8 +23,10 @@ const modules = {
   "/convex/resource.ts": async () => resource,
 };
 
-test("declares npm without an app or extension connect flow", () => {
-  expect(npmIdentity).toEqual({ system: "npm", name: "npm", connectHosts: [] });
+test("declares npm's browser approval without credential inputs", () => {
+  expect(npmIdentity).toEqual({ system: "npm", name: "npm", connectHosts: [],
+    connect: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] },
+  });
 });
 
 const ORGANIZATION_TOKEN = "organization-npm-token";
