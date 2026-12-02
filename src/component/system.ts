@@ -2,6 +2,7 @@ import { Effect, Option, pipe } from "effect";
 import type { ConnectorSystem, SystemCall, SystemFailure } from "jive-abstract-connector";
 import type { packageRegistry } from "jive-abstract-connector-package-registry";
 import { npmBlob, parseNpmBlob } from "../blob";
+import { npmIdentity } from "../identity";
 import { internal } from "./_generated/api";
 import { env } from "./_generated/server";
 import { GITHUB_ACTIONS_JWKS_URL, githubKeySet, verifyIdToken } from "./npm/githubIdToken";
@@ -224,7 +225,7 @@ const provisionOwned = (call: ResourceCall, input: {
 
 /** npm, for `defineConnector`. */
 export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
-  system: "npm",
+  system: npmIdentity.system,
 
   refusals: {
     npmAccount: "npm could not verify the account; connect npm again",

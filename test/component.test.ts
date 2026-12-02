@@ -3,6 +3,7 @@ import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { npmBlob } from "../src/blob";
+import { npmIdentity } from "../src/client/index";
 import * as connection from "../src/component/connection";
 import * as organizations from "../src/component/organizations";
 import * as packages from "../src/component/packages";
@@ -21,6 +22,10 @@ const modules = {
   "/convex/packages.ts": async () => packages,
   "/convex/resource.ts": async () => resource,
 };
+
+test("declares npm without an app or extension connect flow", () => {
+  expect(npmIdentity).toEqual({ system: "npm", name: "npm", connectHosts: [] });
+});
 
 const ORGANIZATION_TOKEN = "organization-npm-token";
 const OTHER_ACCOUNT_TOKEN = "other-account-npm-token";

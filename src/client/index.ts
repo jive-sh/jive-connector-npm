@@ -2,3 +2,4 @@
 export { npmBlob, type NpmBlob } from "../blob";
 export { NPM_AUDIENCE, PIPELINE_WORKFLOW_FILE } from "../oidc";
 export { verifyNpmPublishJob } from "../component/npm/githubIdToken";
+export { npmIdentity } from "../identity";

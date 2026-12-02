@@ -4,6 +4,8 @@ A Jive connector to npm. Install it as a Convex component to provision packages 
 
 ## Install
 
+Import `npmIdentity` from the package root for the system and display name. Its app and extension connect host list is empty. Jive's server connects npm through its CLI.
+
 ```ts
 import { defineApp } from "convex/server";
 import { v } from "convex/values";
