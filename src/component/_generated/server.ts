@@ -42,6 +42,7 @@ type Env = {
   readonly CONNECTION_KEY: string | undefined;
   readonly GITHUB_ACTIONS_JWKS_URL: string | undefined;
   readonly NPM_REGISTRY_URL: string | undefined;
+  readonly REQUIRE_ACCOUNT_ACTIVATION: "true" | undefined;
 };
 
 /**

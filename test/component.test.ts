@@ -169,6 +169,22 @@ const connectForBoth = async (): Promise<string> => {
   return id;
 };
 
+test("single-account installations let the npm account reconnect without changing its connection ID", async () => {
+  const previous = process.env.REQUIRE_ACCOUNT_ACTIVATION;
+  process.env.REQUIRE_ACCOUNT_ACTIVATION = "true";
+  try {
+    const first = await connect();
+    const different = await t.action(action("connection:connect"), {
+      organization: ORGANIZATION, reach: ["*"], blob: npmBlob({ token: OTHER_ACCOUNT_TOKEN, endable: false }),
+    });
+    expect(different).toMatchObject({ status: "refused" });
+    expect(await connect()).toBe(first);
+  } finally {
+    if (previous === undefined) delete process.env.REQUIRE_ACCOUNT_ACTIVATION;
+    else process.env.REQUIRE_ACCOUNT_ACTIVATION = previous;
+  }
+});
+
 const create = (input: { readonly connection: string; readonly repository: Repository; readonly name: string; readonly organization?: string }) =>
   t.action(action("packages:create"), {
     connection: input.connection,
