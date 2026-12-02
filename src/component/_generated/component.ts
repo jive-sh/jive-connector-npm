@@ -67,6 +67,17 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      forOrganization: FunctionReference<
+        "query",
+        "internal",
+        { organization: string },
+        Array<{
+          account: { id: string; name: string };
+          connection: string;
+          expiresAt: number | null;
+        }>,
+        Name
+      >;
       issue: FunctionReference<
         "action",
         "internal",
