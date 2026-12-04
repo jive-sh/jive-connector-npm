@@ -9,6 +9,7 @@ import type { TrustSetupReply } from "../src/component/trustState";
 const runStart = makeFunctionReference<"action", any, TrustSetupReply>("trustSetup:start");
 const runPoll = makeFunctionReference<"action", any, TrustSetupReply>("trustSetup:poll");
 const list = makeFunctionReference<"query", any, { packageName: string; verified: boolean }[]>("trustData:targets");
+const enroll = makeFunctionReference<"mutation", any, number>("trustData:ensureAuditedGrants");
 
 test("one npm web approval sets up and verifies the exact granted batch", async () => {
   const t = convexTest(schema, {
@@ -43,10 +44,12 @@ test("one npm web approval sets up and verifies the exact granted batch", async 
   let ended = false;
   const prevFetch = globalThis.fetch;
   const prevKey = process.env.CONNECTION_KEY;
+  const prevRegistry = process.env.NPM_REGISTRY_URL;
   const prevNow = Date.now;
   let elapsed = 0;
   Date.now = () => prevNow() + elapsed;
   process.env.CONNECTION_KEY = `1:${Buffer.alloc(32, 1).toString("base64")}`;
+  process.env.NPM_REGISTRY_URL = registry;
   globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
     const request = new Request(input, init);
     const url = new URL(request.url);
@@ -77,6 +80,11 @@ test("one npm web approval sets up and verifies the exact granted batch", async 
   try {
     expect(await t.query(list, { organization, connection, targets: [...targets, ungranted] }))
       .toMatchObject([{ packageName: "first", verified: false }, { packageName: "second", verified: false }]);
+    expect(await t.mutation(enroll, { organization, connection, targets: [targets[0], ungranted] })).toBe(1);
+    expect(await t.mutation(enroll, { organization, connection, targets: [targets[0], ungranted] })).toBe(0);
+    expect(await t.run(({ db }) => db.query("grants").withIndex("by_connection_and_holder", (q) =>
+      q.eq("connection", connection).eq("holder", "repository:20")).collect()))
+      .toMatchObject([{ instance: "*" }, { instance: "wildcard" }]);
     const start = await t.action(runStart, { ...identity, targets });
     expect(start).toMatchObject({ status: "waiting", count: 2, account });
     if (start.status !== "waiting") throw new Error("Missing approval request");
@@ -103,5 +111,7 @@ test("one npm web approval sets up and verifies the exact granted batch", async 
     globalThis.fetch = prevFetch;
     if (prevKey === undefined) delete process.env.CONNECTION_KEY;
     else process.env.CONNECTION_KEY = prevKey;
+    if (prevRegistry === undefined) delete process.env.NPM_REGISTRY_URL;
+    else process.env.NPM_REGISTRY_URL = prevRegistry;
   }
 });

@@ -1,5 +1,5 @@
 import { v } from "convex/values";
-import { internalMutation, internalQuery, query, type QueryCtx } from "./_generated/server";
+import { internalMutation, internalQuery, mutation, query, type QueryCtx } from "./_generated/server";
 import { trustRequest, trustSetupArgs, trustTarget, type TrustTarget } from "./trustState";
 import { isPackageName } from "./npm/names";
 
@@ -39,6 +39,42 @@ async function exactTargets(ctx: QueryCtx, args: { organization: string; connect
 export const targets = query({
   args: { ...connectionArgs, targets: v.array(trustTarget) },
   handler: exactTargets,
+});
+
+/** The installing organization can seed its reviewed exact grants without replacing existing ones. */
+export const ensureAuditedGrants = mutation({
+  args: { ...connectionArgs, targets: v.array(trustTarget) },
+  returns: v.number(),
+  handler: async (ctx, args) => {
+    const connection = ctx.db.normalizeId("connections", args.connection);
+    const account = connection === null ? null : await ctx.db.get(connection);
+    if (connection === null || account?.organization !== args.organization || account.system !== "npm" || account.shared ||
+      args.targets.length > 80 || new Set(args.targets.map(({ packageName }) => packageName)).size !== args.targets.length) {
+      throw new Error("The audited npm package grants are unavailable.");
+    }
+    let count = 0;
+    for (const target of args.targets) {
+      if (!isPackageName(target.packageName) || !/^\d{1,20}$/.test(target.repositoryId) ||
+        (!account.reach.includes("*") && !account.reach.includes(target.repository.owner.toLowerCase()))) {
+        throw new Error("The audited npm package is outside the connection's scope.");
+      }
+      const ready = await packageRow(ctx, target.packageName);
+      const reserved = await ctx.db.query("packageReservations").withIndex("by_package_name", (q) => q.eq("packageName", target.packageName)).unique();
+      if ((ready !== null && ready.codeRepositoryId !== target.repositoryId) ||
+        (reserved !== null && reserved.codeRepositoryId !== target.repositoryId)) {
+        throw new Error("An audited npm package is bound to a different repository.");
+      }
+      const holder = `repository:${target.repositoryId}`;
+      const grants = await ctx.db.query("grants").withIndex("by_connection_and_holder", (q) =>
+        q.eq("connection", connection).eq("holder", holder)).collect();
+      if (grants.some((grant) => grant.resourceType === "package" && grant.permission === "publish" &&
+        grant.names === "resource" && grant.instance === target.packageName && grant.immutableId === undefined &&
+        grant.organization === undefined)) continue;
+      await ctx.db.insert("grants", { connection, holder, resourceType: "package", instance: target.packageName, permission: "publish", names: "resource" });
+      count++;
+    }
+    return count;
+  },
 });
 
 async function activeRequest(ctx: QueryCtx, organization: string) {

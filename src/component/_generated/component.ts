@@ -430,6 +430,22 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         any,
         Name
       >;
+      ensureAuditedGrants: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          connection: string;
+          organization: string;
+          targets: Array<{
+            environment: string;
+            packageName: string;
+            repository: { name: string; owner: string };
+            repositoryId: string;
+          }>;
+        },
+        number,
+        Name
+      >;
       targets: FunctionReference<
         "query",
         "internal",
