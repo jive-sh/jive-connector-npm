@@ -17,7 +17,6 @@ test("one npm web approval sets up and verifies the exact granted batch", async 
     "/convex/trustData.ts": async () => trustData,
     "/convex/trustSetup.ts": async () => trustSetup,
   });
-  const registry = "https://registry.npmjs.org";
   const account = "fixture-maintainer";
   const organization = "fixture-org";
   const token = "npm-test-session-token";
@@ -42,19 +41,15 @@ test("one npm web approval sets up and verifies the exact granted batch", async 
   const writes: string[] = [];
   let reusable = false;
   let ended = false;
-  const prevFetch = globalThis.fetch;
   const prevKey = process.env.CONNECTION_KEY;
   const prevRegistry = process.env.NPM_REGISTRY_URL;
   const prevNow = Date.now;
   let elapsed = 0;
   Date.now = () => prevNow() + elapsed;
   process.env.CONNECTION_KEY = `1:${Buffer.alloc(32, 1).toString("base64")}`;
-  process.env.NPM_REGISTRY_URL = registry;
-  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
-    const request = new Request(input, init);
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     const url = new URL(request.url);
-    expect(url.origin).toBe(registry);
-    if (url.pathname === "/-/v1/login") return Response.json({ loginUrl: "https://www.npmjs.com/login", doneUrl: registry + "/-/login-poll" });
+    if (url.pathname === "/-/v1/login") return Response.json({ loginUrl: "https://www.npmjs.com/login", doneUrl: url.origin + "/-/login-poll" });
     if (url.pathname === "/-/login-poll") return Response.json({ token });
     if (url.pathname === "/-/trust-poll") return Response.json({ token: approved });
     expect(request.headers.get("authorization")).toBe(`Bearer ${token}`);
@@ -67,14 +62,15 @@ test("one npm web approval sets up and verifies the exact granted batch", async 
     if (name === undefined) throw new Error("Unexpected request");
     if (request.method === "GET") return Response.json(configured.has(name) ? [configured.get(name)] : []);
     if (!reusable && request.headers.get("npm-otp") !== approved) {
-      return Response.json({ authUrl: "https://www.npmjs.com/auth/cli/approve", doneUrl: registry + "/-/trust-poll" }, { status: 401 });
+      return Response.json({ authUrl: "https://www.npmjs.com/auth/cli/approve", doneUrl: url.origin + "/-/trust-poll" }, { status: 401 });
     }
     reusable = true;
     const [publisher] = await request.json();
     writes.push(name);
     configured.set(name, { id: name, ...publisher });
     return Response.json([]);
-  }, { preconnect: prevFetch.preconnect });
+  } });
+  process.env.NPM_REGISTRY_URL = server.url.origin;
 
   const identity = { connection, organization, owner: "jive-owner" };
   try {
@@ -108,7 +104,7 @@ test("one npm web approval sets up and verifies the exact granted batch", async 
     expect(await t.run(({ db }) => db.query("trustRequests").collect())).toEqual([]);
   } finally {
     Date.now = prevNow;
-    globalThis.fetch = prevFetch;
+    server.stop(true);
     if (prevKey === undefined) delete process.env.CONNECTION_KEY;
     else process.env.CONNECTION_KEY = prevKey;
     if (prevRegistry === undefined) delete process.env.NPM_REGISTRY_URL;
