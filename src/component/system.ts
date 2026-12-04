@@ -4,6 +4,7 @@ import type { ConnectorSystem, SystemCall, SystemFailure } from "jive-abstract-c
 import type { packageRegistry } from "jive-abstract-connector-package-registry";
 import { npmBlob, parseNpmBlob } from "../blob";
 import { npmIdentity } from "../identity";
+import { PIPELINE_WORKFLOW_FILE } from "../oidc";
 import { internal } from "./_generated/api";
 import { env } from "./_generated/server";
 import { GITHUB_ACTIONS_JWKS_URL, githubKeySet, verifyIdToken } from "./npm/githubIdToken";
@@ -181,6 +182,14 @@ const provisionOwned = (call: ResourceCall, input: {
     const readOwner = run(() => ctx.runQuery(internal.resource.packageOwner, { packageName }));
     const owner = yield* readOwner;
     if (owner !== null && owner !== codeRepositoryId) return notBoundHere(packageName);
+    const previous = yield* run(() => ctx.runQuery(internal.resource.packageRecord, { packageName }));
+    if (previous?.codeRepositoryId === codeRepositoryId && input.publishers.every((publisher) =>
+      publisher.workflowFile === PIPELINE_WORKFLOW_FILE && previous.verifiedPublishers?.some((verified) =>
+        sameClaims(claimsOf(publisher), claimsOf({ ...verified, workflowFile: PIPELINE_WORKFLOW_FILE }))))) {
+      // The publish step still proves current npm acceptance by exchanging its own signed GitHub identity.
+      return { status: "ready" as const, resource: resourceOf({ name: packageName, access: input.access,
+        publishers: input.publishers.map((publisher) => ({ ...publisher, status: "unvalidated" as const })) }) };
+    }
     const holder = crypto.randomUUID();
     const claimed = yield* run(() => ctx.runMutation(internal.resource.claim, { packageName, holder, expiresInMs: CLAIM_MS }));
     if (!claimed) return inProgress;

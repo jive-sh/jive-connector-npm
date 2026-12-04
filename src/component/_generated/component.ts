@@ -422,4 +422,110 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         Name
       >;
     };
+    trustData: {
+      active: FunctionReference<
+        "query",
+        "internal",
+        { connection: string; organization: string; owner: string },
+        any,
+        Name
+      >;
+      targets: FunctionReference<
+        "query",
+        "internal",
+        {
+          connection: string;
+          organization: string;
+          targets: Array<{
+            environment: string;
+            packageName: string;
+            repository: { name: string; owner: string };
+            repositoryId: string;
+          }>;
+        },
+        any,
+        Name
+      >;
+    };
+    trustSetup: {
+      cancel: FunctionReference<
+        "action",
+        "internal",
+        {
+          connection: string;
+          organization: string;
+          owner: string;
+          requestId: string;
+        },
+        boolean,
+        Name
+      >;
+      poll: FunctionReference<
+        "action",
+        "internal",
+        {
+          connection: string;
+          organization: string;
+          owner: string;
+          permitted: Array<{
+            environment: string;
+            packageName: string;
+            repository: { name: string; owner: string };
+            repositoryId: string;
+          }>;
+          requestId: string;
+        },
+        | {
+            account: string;
+            count: number;
+            pollAfterMs: number;
+            requestId: string;
+            status: "waiting";
+            url: string;
+          }
+        | {
+            account: string;
+            count: number;
+            pollAfterMs: number;
+            requestId: string;
+            status: "working";
+          }
+        | { status: "done" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      start: FunctionReference<
+        "action",
+        "internal",
+        {
+          connection: string;
+          organization: string;
+          owner: string;
+          targets: Array<{
+            environment: string;
+            packageName: string;
+            repository: { name: string; owner: string };
+            repositoryId: string;
+          }>;
+        },
+        | {
+            account: string;
+            count: number;
+            pollAfterMs: number;
+            requestId: string;
+            status: "waiting";
+            url: string;
+          }
+        | {
+            account: string;
+            count: number;
+            pollAfterMs: number;
+            requestId: string;
+            status: "working";
+          }
+        | { status: "done" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+    };
   };

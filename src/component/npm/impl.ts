@@ -31,6 +31,7 @@ const PUBLISH_PERMISSION = "createPackage";
 const TrustConfigs = Schema.fromJsonString(Schema.Array(Schema.Struct({
   id: Schema.String,
   type: Schema.String,
+  permissions: Schema.optionalKey(Schema.Array(Schema.String)),
   claims: Schema.Struct({
     repository: Schema.optionalKey(Schema.String),
     workflow_ref: Schema.optionalKey(Schema.Struct({ file: Schema.String })),
@@ -235,6 +236,25 @@ class NpmRegistryImpl implements INpmRegistry {
     return { status: "done", value: undefined };
   }
 
+  *hasTrustedPublisher(input: WriteAsAccount & { readonly claims: TrustedPublisherClaims }): Effect.fn.Return<
+    WriteAnswer<boolean>,
+    RegistryRequestFailed
+  > {
+    const operation = `verify the trusted publisher of ${input.packageName}`;
+    const request = HttpClientRequest.get(yield* this.trustUrl(operation, input.packageName));
+    const answer = yield* this.sendWrite(operation, request, input);
+    if (answer.status === "secondFactorRequired") return answer;
+    if (answer.value.status !== 200) return yield* this.unexpected(operation, answer.value);
+    const configs = yield* this.decode(operation, TrustConfigs, answer.value);
+    const { repository, workflowFile, environment } = input.claims;
+    return { status: "done", value: configs.some(({ type, claims, permissions }) =>
+      type === "github" &&
+      claims.repository?.toLowerCase() === `${repository.owner}/${repository.name}`.toLowerCase() &&
+      claims.workflow_ref?.file === workflowFile &&
+      claims.environment === environment &&
+      permissions?.includes(PUBLISH_PERMISSION) === true) };
+  }
+
   *removeTrustedPublisher(input: WriteAsAccount & { readonly id: string }): Effect.fn.Return<WriteAnswer<boolean>, RegistryRequestFailed> {
     const operation = `remove trusted publisher ${input.id} from ${input.packageName}`;
     const request = HttpClientRequest.delete(`${yield* this.trustUrl(operation, input.packageName)}/${encodeURIComponent(input.id)}`);
@@ -371,15 +391,15 @@ class NpmRegistryImpl implements INpmRegistry {
   }
 
   /**
-   * Sends a write as the account. When npm refuses it with the security-key page, returns that page.
-   * No `npm-otp` header is sent, and `doneUrl` is not polled.
+   * Sends an authenticated request, with the one-time result from npm when resuming its web challenge.
    */
   private *sendWrite(
     operation: string,
     request: HttpClientRequest.HttpClientRequest,
     input: WriteAsAccount,
   ): Effect.fn.Return<WriteAnswer<RegistryAnswer>, RegistryRequestFailed> {
-    const answer = yield* this.send(operation, this.authenticated(request, input.account));
+    const authenticated = this.authenticated(request, input.account);
+    const answer = yield* this.send(operation, input.otp === undefined ? authenticated : HttpClientRequest.setHeader(authenticated, "npm-otp", input.otp));
     const page = securityKeyPage(answer);
     if (page === undefined) return { status: "done", value: answer };
     const required: SecondFactorRequired = { status: "secondFactorRequired", pageUrl: page.authUrl, resultUrl: page.doneUrl };
@@ -389,8 +409,9 @@ class NpmRegistryImpl implements INpmRegistry {
   private *send(operation: string, request: HttpClientRequest.HttpClientRequest): Effect.fn.Return<RegistryAnswer, RegistryRequestFailed> {
     return yield* pipe(
       this.client.execute(request),
+      Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual", signal: AbortSignal.timeout(20_000) }),
       Effect.flatMap((response) => Effect.map(response.text, (text) => ({ status: response.status, headers: response.headers, text }))),
-      Effect.mapError((e) => new RegistryRequestFailed({ operation, detail: e.message })),
+      Effect.mapError(() => new RegistryRequestFailed({ operation, detail: "npm could not be reached" })),
     );
   }
 
@@ -402,7 +423,7 @@ class NpmRegistryImpl implements INpmRegistry {
   }
 
   private *unexpected(operation: string, answer: RegistryAnswer): Effect.fn.Return<never, RegistryRequestFailed> {
-    return yield* new RegistryRequestFailed({ operation, detail: `it answered ${answer.status}: ${answer.text.slice(0, 500)}` });
+    return yield* new RegistryRequestFailed({ operation, detail: `it answered ${answer.status}` });
   }
 }
 

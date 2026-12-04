@@ -24,6 +24,9 @@ import type * as placeholder from "../placeholder.js";
 import type * as publisherPlan from "../publisherPlan.js";
 import type * as resource from "../resource.js";
 import type * as system from "../system.js";
+import type * as trustData from "../trustData.js";
+import type * as trustSetup from "../trustSetup.js";
+import type * as trustState from "../trustState.js";
 import type * as validators from "../validators.js";
 
 import type {
@@ -50,6 +53,9 @@ const fullApi: ApiFromModules<{
   publisherPlan: typeof publisherPlan;
   resource: typeof resource;
   system: typeof system;
+  trustData: typeof trustData;
+  trustSetup: typeof trustSetup;
+  trustState: typeof trustState;
   validators: typeof validators;
 }> = anyApi as any;
 

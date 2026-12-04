@@ -2,6 +2,7 @@ import { v } from "convex/values";
 import { internalMutation, internalQuery, query, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { sameClaims } from "./claims";
 import { publisherAttempt } from "./validators";
+import { verifiedPublisher } from "./trustState";
 
 const packageByName = (ctx: QueryCtx | MutationCtx, packageName: string) =>
   ctx.db.query("packages").withIndex("by_package_name", (q) => q.eq("packageName", packageName)).unique();
@@ -55,10 +56,12 @@ export const packageRecord = internalQuery({
   returns: v.union(v.null(), v.object({
     codeRepositoryId: v.string(),
     trustedPublishers: v.array(registeredPublisher),
+    verifiedPublishers: v.optional(v.array(verifiedPublisher)),
   })),
   handler: async (ctx, { packageName }) => {
     const record = await ctx.db.query("packages").withIndex("by_package_name", (q) => q.eq("packageName", packageName)).unique();
-    return record === null ? null : { codeRepositoryId: record.codeRepositoryId, trustedPublishers: record.trustedPublishers };
+    return record === null ? null : { codeRepositoryId: record.codeRepositoryId, trustedPublishers: record.trustedPublishers,
+      ...(record.verifiedPublishers === undefined ? {} : { verifiedPublishers: record.verifiedPublishers }) };
   },
 });
 

@@ -21,7 +21,9 @@ export interface AsAccount {
 export type PackageAccess = "public" | "restricted";
 
 /** A write acting as a person's account. npm's second factor is a security key, not a password this write carries. */
-export interface WriteAsAccount extends AsAccount {}
+export interface WriteAsAccount extends AsAccount {
+  readonly otp?: string;
+}
 
 /**
  * npm wants its security key before this write. `pageUrl` is npm's page (`authUrl` on www.npmjs.com). `resultUrl` is
@@ -59,6 +61,11 @@ export interface INpmRegistry {
    * its publisher; publishers of other providers are left out. A read: npm asking for a second factor fails it.
    */
   listTrustedPublishers(input: AsAccount): Effect.fn.Return<ReadonlyArray<TrustedPublisher>, RegistryRequestFailed>;
+  /** Checks the exact workflow and direct-publish permission, following npm's web challenge when required. */
+  hasTrustedPublisher(input: WriteAsAccount & { readonly claims: TrustedPublisherClaims }): Effect.fn.Return<
+    WriteAnswer<boolean>,
+    RegistryRequestFailed
+  >;
   /** Adds a trusted publisher allowed to publish the package. */
   addTrustedPublisher(input: WriteAsAccount & { readonly claims: TrustedPublisherClaims }): Effect.fn.Return<
     WriteAnswer<void>,

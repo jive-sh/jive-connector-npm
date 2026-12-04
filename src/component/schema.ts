@@ -2,11 +2,13 @@ import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
 import { connectionTables, deviceSignInTable } from "jive-abstract-connector";
 import { publisherAttempt } from "./validators";
+import { trustRequest, verifiedPublisher } from "./trustState";
 
 // The component's own tables; an installing app cannot read them except through the component's functions.
 export default defineSchema({
   ...connectionTables,
   deviceSignIns: deviceSignInTable,
+  trustRequests: defineTable(trustRequest).index("by_organization", ["organization"]),
 
   /**
    * Each package `packages.create` provisioned. It is bound to the code repository that first provisioned it
@@ -18,6 +20,7 @@ export default defineSchema({
     packageName: v.string(),
     codeRepositoryId: v.string(),
     trustedPublishers: v.array(v.object({ environment: v.string(), registeredAt: v.number() })),
+    verifiedPublishers: v.optional(v.array(verifiedPublisher)),
     lastProvisionedAt: v.number(),
   }).index("by_package_name", ["packageName"]).index("by_code_repository", ["codeRepositoryId"]),
 

@@ -67,3 +67,24 @@ export async function endWebSession(token: string, registryUrl?: string): Promis
   });
   return response.ok || response.status === 401 || response.status === 404;
 }
+
+/** npm's web OTP flow uses a separate approval page and result endpoint. */
+export function webApproval(pageUrl: string, resultUrl: string, registryUrl?: string) {
+  const page = queryUrl(pageUrl, NPM_LOGIN_ORIGIN, "/");
+  const poll = queryUrl(resultUrl, registry(registryUrl).origin, "/-/");
+  return page === null || poll === null ? null : { page: page.href, poll: poll.href };
+}
+
+export async function pollWebApproval(poll: string, registryUrl?: string): Promise<
+  { status: "pending" } | { status: "expired" } | { status: "approved"; otp: string }
+> {
+  const url = queryUrl(poll, registry(registryUrl).origin, "/-/");
+  if (url === null) return { status: "expired" };
+  const response = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(20_000), headers: { accept: "application/json" } });
+  if (response.status === 202) return { status: "pending" };
+  if (response.status !== 200) return { status: "expired" };
+  const { token } = await response.json();
+  return typeof token === "string" && /^[\x21-\x7e]{1,4096}$/.test(token)
+    ? { status: "approved", otp: token }
+    : { status: "expired" };
+}
