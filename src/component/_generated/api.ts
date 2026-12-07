@@ -16,6 +16,7 @@ import type * as npm_githubIdToken from "../npm/githubIdToken.js";
 import type * as npm_impl from "../npm/impl.js";
 import type * as npm_interface from "../npm/interface.js";
 import type * as npm_names from "../npm/names.js";
+import type * as npm_orgPasskey from "../npm/orgPasskey.js";
 import type * as npm_tarball from "../npm/tarball.js";
 import type * as npm_webLogin from "../npm/webLogin.js";
 import type * as organizations from "../organizations.js";
@@ -46,6 +47,7 @@ const fullApi: ApiFromModules<{
   "npm/impl": typeof npm_impl;
   "npm/interface": typeof npm_interface;
   "npm/names": typeof npm_names;
+  "npm/orgPasskey": typeof npm_orgPasskey;
   "npm/tarball": typeof npm_tarball;
   "npm/webLogin": typeof npm_webLogin;
   organizations: typeof organizations;

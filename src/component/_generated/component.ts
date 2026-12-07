@@ -205,7 +205,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { resource: { id: string; name: string }; status: "ready" }
         | { retryAfterSeconds: number; status: "inProgress" }
         | { reason: string; status: "personNeeded"; url: string }
-        | { passkeyId?: string; reason: string; rpId: string; status: "passkeyApproval"; url: string }
+        | {
+            passkeyId?: string;
+            reason: string;
+            rpId: string;
+            status: "passkeyApproval";
+            url: string;
+          }
         | { reason: string; status: "refused" },
         Name
       >;
@@ -260,7 +266,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { resource: { id: string; name: string }; status: "ready" }
         | { retryAfterSeconds: number; status: "inProgress" }
         | { reason: string; status: "personNeeded"; url: string }
-        | { passkeyId?: string; reason: string; rpId: string; status: "passkeyApproval"; url: string }
+        | {
+            passkeyId?: string;
+            reason: string;
+            rpId: string;
+            status: "passkeyApproval";
+            url: string;
+          }
         | { reason: string; status: "refused" }
         | { status: "missing" },
         Name
@@ -299,7 +311,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           }
         | { retryAfterSeconds: number; status: "inProgress" }
         | { reason: string; status: "personNeeded"; url: string }
-        | { passkeyId?: string; reason: string; rpId: string; status: "passkeyApproval"; url: string }
+        | {
+            passkeyId?: string;
+            reason: string;
+            rpId: string;
+            status: "passkeyApproval";
+            url: string;
+          }
         | { reason: string; status: "refused" },
         Name
       >;
@@ -400,7 +418,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           }
         | { retryAfterSeconds: number; status: "inProgress" }
         | { reason: string; status: "personNeeded"; url: string }
-        | { passkeyId?: string; reason: string; rpId: string; status: "passkeyApproval"; url: string }
+        | {
+            passkeyId?: string;
+            reason: string;
+            rpId: string;
+            status: "passkeyApproval";
+            url: string;
+          }
         | { reason: string; status: "refused" }
         | { status: "missing" },
         Name
@@ -507,12 +531,12 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | {
             account: string;
             count: number;
+            passkeyId?: string;
             pollAfterMs: number;
             requestId: string;
+            rpId?: string;
             status: "waiting";
             url: string;
-            rpId?: string;
-            passkeyId?: string;
           }
         | {
             account: string;
@@ -542,12 +566,12 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | {
             account: string;
             count: number;
+            passkeyId?: string;
             pollAfterMs: number;
             requestId: string;
+            rpId?: string;
             status: "waiting";
             url: string;
-            rpId?: string;
-            passkeyId?: string;
           }
         | {
             account: string;
