@@ -156,3 +156,60 @@ export const recordProvisioned = internalMutation({
     return true;
   },
 });
+
+const passkeyApprovalRow = v.object({
+  pageUrl: v.string(),
+  pollUrl: v.string(),
+  reason: v.string(),
+  rpId: v.string(),
+  passkeyId: v.optional(v.string()),
+  write: v.union(v.literal("access"), v.literal("provision")),
+});
+
+/** Remembers npm's page for a write the organization's passkey still has to approve. */
+export const rememberPasskeyApproval = internalMutation({
+  args: { packageName: v.string(), ...passkeyApprovalRow.fields },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const row = {
+      packageName: args.packageName,
+      pageUrl: args.pageUrl,
+      pollUrl: args.pollUrl,
+      reason: args.reason,
+      rpId: args.rpId,
+      write: args.write,
+      ...(args.passkeyId === undefined ? {} : { passkeyId: args.passkeyId }),
+    };
+    const existing = await ctx.db.query("passkeyApprovals").withIndex("by_package_name", (q) => q.eq("packageName", args.packageName)).unique();
+    if (existing === null) await ctx.db.insert("passkeyApprovals", row);
+    else await ctx.db.patch(existing._id, row);
+    return null;
+  },
+});
+
+export const passkeyApprovalFor = internalQuery({
+  args: { packageName: v.string() },
+  returns: v.union(v.null(), passkeyApprovalRow),
+  handler: async (ctx, { packageName }) => {
+    const row = await ctx.db.query("passkeyApprovals").withIndex("by_package_name", (q) => q.eq("packageName", packageName)).unique();
+    if (row === null) return null;
+    return {
+      pageUrl: row.pageUrl,
+      pollUrl: row.pollUrl,
+      reason: row.reason,
+      rpId: row.rpId,
+      write: row.write,
+      ...(row.passkeyId === undefined ? {} : { passkeyId: row.passkeyId }),
+    };
+  },
+});
+
+export const forgetPasskeyApproval = internalMutation({
+  args: { packageName: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { packageName }) => {
+    const row = await ctx.db.query("passkeyApprovals").withIndex("by_package_name", (q) => q.eq("packageName", packageName)).unique();
+    if (row !== null) await ctx.db.delete(row._id);
+    return null;
+  },
+});

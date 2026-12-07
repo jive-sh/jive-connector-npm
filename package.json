@@ -2,7 +2,7 @@
   "$schema": "./package.schema.json",
   "name": "jive-connector-package-registry-npm",
   "description": "The npm connector: sealed accounts, granted package provisioning, trusted publishers and per-package OIDC publish tokens.",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -18,7 +18,7 @@
   "dependencies": {
     "effect": "^4.0.0",
     "fflate": "^0.8.3",
-    "jive-abstract-connector": "0.8.2",
+    "jive-abstract-connector": "0.9.0",
     "jive-abstract-connector-package-registry": "0.5.5",
     "jose": "6.2.18",
     "validate-npm-package-name": "8.0.0"

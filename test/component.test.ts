@@ -7,6 +7,7 @@ import { npmIdentity } from "../src/client/index";
 import * as connection from "../src/component/connection";
 import * as organizations from "../src/component/organizations";
 import * as packages from "../src/component/packages";
+import * as passkeyReference from "../src/component/passkeyReference";
 import * as resource from "../src/component/resource";
 import schema from "../src/component/schema";
 
@@ -20,6 +21,7 @@ const modules = {
   "/convex/connection.ts": async () => connection,
   "/convex/organizations.ts": async () => organizations,
   "/convex/packages.ts": async () => packages,
+  "/convex/passkeyReference.ts": async () => passkeyReference,
   "/convex/resource.ts": async () => resource,
 };
 
@@ -154,17 +156,21 @@ const callerOf = (repository: Repository, organization = ORGANIZATION) => ({ hol
 const everyPackage = (permission: string) => ({ resourceType: "package", instance: "*", permission });
 const publishersOf = (repository: Repository) => [{ repository: { owner: repository.owner, name: repository.name }, workflowFile: "pipeline.yml", environment: "latest" }];
 
-const connect = async (input: { readonly token?: string; readonly endable?: boolean } = {}): Promise<string> => {
+const connect = async (input: { readonly token?: string; readonly endable?: boolean; readonly passkeyId?: string } = {}): Promise<string> => {
   const answer = await t.action(action("connection:connect"), {
-    organization: ORGANIZATION, reach: ["*"], blob: npmBlob({ token: input.token ?? ORGANIZATION_TOKEN, endable: input.endable ?? false }),
+    organization: ORGANIZATION, reach: ["*"], blob: npmBlob({
+      token: input.token ?? ORGANIZATION_TOKEN,
+      endable: input.endable ?? false,
+      ...(input.passkeyId === undefined ? {} : { passkeyId: input.passkeyId }),
+    }),
   });
   expect(answer).toMatchObject({ status: "connected", account: { id: "acme-bot" } });
   return answer.connection;
 };
 
 /** A connection both repositories hold every package permission on, so only the binding separates them. */
-const connectForBoth = async (): Promise<string> => {
-  const id = await connect();
+const connectForBoth = async (input: { readonly passkeyId?: string } = {}): Promise<string> => {
+  const id = await connect(input);
   for (const repository of [SITE, DOCS]) await t.mutation(mutation("connection:allow"), { connection: id, organization: ORGANIZATION, holder: `repository:${repository.id}`, grants: [everyPackage("publish"), everyPackage("administer")] });
   return id;
 };
@@ -284,10 +290,27 @@ describe("packages.create", () => {
   test("answers npm's page when npm wants its security key, binding nothing, and lets the next caller in", async () => {
     const id = await connectForBoth();
     npm.guarded = true;
-    expect(await create({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({ status: "personNeeded", url: SECURITY_KEY_PAGE });
+    expect(await create({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({ status: "passkeyApproval", url: SECURITY_KEY_PAGE, rpId: "www.npmjs.com" });
     expect(await rows()).toEqual([]);
     npm.guarded = false;
     expect(await create({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({ status: "ready" });
+  });
+
+  test("a guarded write names the passkey reference carried on the connection", async () => {
+    const id = await connectForBoth({ passkeyId: "org-passkey-1" });
+    npm.guarded = true;
+    expect(await create({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({
+      status: "passkeyApproval", url: SECURITY_KEY_PAGE, rpId: "www.npmjs.com", passkeyId: "org-passkey-1",
+    });
+  });
+
+  test("a noted passkey reference is used when the connection blob has none", async () => {
+    const id = await connectForBoth();
+    expect(await t.mutation(mutation("passkeyReference:note"), { organization: ORGANIZATION, passkeyId: "noted-passkey" })).toBeNull();
+    npm.guarded = true;
+    expect(await create({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({
+      status: "passkeyApproval", rpId: "www.npmjs.com", passkeyId: "noted-passkey",
+    });
   });
 
   test("refuses a package the account doesn't maintain", async () => {

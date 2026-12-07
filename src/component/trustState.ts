@@ -26,7 +26,12 @@ export const verifiedPublisher = v.object({
 });
 
 export const trustSetupReply = v.union(
-  v.object({ status: v.literal("waiting"), requestId: v.string(), url: v.string(), count: v.number(), account: v.string(), pollAfterMs: v.number() }),
+  v.object({
+    status: v.literal("waiting"), requestId: v.string(), url: v.string(), count: v.number(), account: v.string(), pollAfterMs: v.number(),
+    /** Set when the wait is npm's security key. The installing deployment's `/org-passkey/npm` signs it. */
+    rpId: v.optional(v.string()),
+    passkeyId: v.optional(v.string()),
+  }),
   v.object({ status: v.literal("working"), requestId: v.string(), count: v.number(), account: v.string(), pollAfterMs: v.number() }),
   v.object({ status: v.literal("done") }),
   v.object({ status: v.literal("refused"), reason: v.string() }),

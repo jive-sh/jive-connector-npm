@@ -1,0 +1,279 @@
+/**
+ * npm's own security-key page (`auth/webauthn-login` in the www.npmjs.com client) posts this assertion. The connector
+ * builds it and asks the caller to sign. It never holds the organization's private key.
+ *
+ * The page's script reads `window.__context__` (`headerName`, `hash`, `context`). "Use security key" calls
+ * `navigator.credentials.get` and `submit`s JSON, `content-type: application/json`, with `x-requested-with`,
+ * `manifest-hash`, and the context's header name set to `1`. A Cloudflare challenge is not something this solves:
+ * the caller keeps the approval page.
+ */
+
+export const NPM_RP_ID = "www.npmjs.com";
+/** The installing deployment signs the ceremony here. The body is sealed under that deployment's `CONNECTION_KEY`. */
+export const ORG_PASSKEY_NPM_PATH = "/org-passkey/npm";
+
+const PAGE_BYTES = 2_000_000;
+
+export interface NpmSecurityKeySign {
+  readonly credentialId: string;
+  readonly signature: Uint8Array;
+}
+
+/** Signs `signedBytes` (`authenticatorData || sha256(clientDataJSON)`). ECDSA then hashes those bytes once more. */
+export type NpmSecurityKeySigner = (signedBytes: Uint8Array) => Promise<NpmSecurityKeySign>;
+
+export type NpmSecurityKeyResult = { readonly status: "submitted" } | { readonly status: "unavailable"; readonly reason: string };
+
+interface PageContext {
+  readonly headerName: string;
+  readonly hash: string;
+  readonly challenge: Uint8Array;
+  readonly rpId: string;
+  readonly allowCredentials: ReadonlyArray<string> | undefined;
+  readonly action: string;
+  readonly csrftoken: string;
+  readonly originalUrl: string | undefined;
+  readonly isTfaEscalation: boolean | undefined;
+  readonly isNewPublishAuthEscalation: boolean | undefined;
+  readonly isNewPasswordResetFlowEscalation: boolean | undefined;
+}
+
+const unavailable = (reason: string): NpmSecurityKeyResult => ({ status: "unavailable", reason });
+
+const bytesOf = (value: string): Uint8Array => new TextEncoder().encode(value);
+
+const concat = (parts: ReadonlyArray<Uint8Array>): Uint8Array => {
+  const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
+  return out;
+};
+
+const sha256 = async (bytes: Uint8Array): Promise<Uint8Array<ArrayBuffer>> => {
+  // A fresh ArrayBuffer: digest rejects a view whose buffer is only ArrayBufferLike.
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", copy));
+};
+
+export const toBase64Url = (bytes: Uint8Array): string => {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+};
+
+export const fromBase64Url = (value: string): Uint8Array | undefined => {
+  if (!/^[A-Za-z0-9_-]+$/.test(value) || value.length > 4096) return undefined;
+  try {
+    const base64 = value.replaceAll("-", "+").replaceAll("_", "/");
+    const binary = atob(base64 + "=".repeat((4 - (base64.length % 4)) % 4));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  } catch {
+    return undefined;
+  }
+};
+
+/** A page this connector may answer: npm's site, or a loopback fixture. */
+const allowedPage = (url: URL): boolean => {
+  if (url.username !== "" || url.password !== "" || url.hash !== "") return false;
+  if (url.protocol === "https:" && url.hostname === NPM_RP_ID) return true;
+  return url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost");
+};
+
+const jsonObjectAt = (source: string, start: number): string | undefined => {
+  if (source[start] !== "{") return undefined;
+  let depth = 0;
+  let mode: "code" | "string" = "code";
+  let quote = "";
+  for (let i = start; i < source.length; i++) {
+    const char = source[i]!;
+    if (mode === "string") {
+      if (char === "\\") {
+        i++;
+        continue;
+      }
+      if (char === quote) mode = "code";
+      continue;
+    }
+    if (char === "\"" || char === "'") {
+      mode = "string";
+      quote = char;
+      continue;
+    }
+    if (char === "{") depth++;
+    else if (char === "}") {
+      depth--;
+      if (depth === 0) return source.slice(start, i + 1);
+    }
+  }
+  return undefined;
+};
+
+const readContext = (html: string): PageContext | undefined => {
+  const marker = html.indexOf("window.__context__");
+  if (marker < 0) return undefined;
+  const equals = html.indexOf("=", marker + "window.__context__".length);
+  if (equals < 0 || equals - marker > 40) return undefined;
+  let cursor = equals + 1;
+  while (html[cursor] === " " || html[cursor] === "\n" || html[cursor] === "\r" || html[cursor] === "\t") cursor++;
+  const literal = jsonObjectAt(html, cursor);
+  if (literal === undefined) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(literal);
+  } catch {
+    return undefined;
+  }
+  if (parsed === null || typeof parsed !== "object") return undefined;
+  const root = parsed as Record<string, unknown>;
+  const headerName = root.headerName;
+  const hash = root.hash;
+  const props = root.context;
+  if (typeof headerName !== "string" || !/^[A-Za-z0-9-]{1,64}$/.test(headerName)) return undefined;
+  if (typeof hash !== "string" || hash.length < 1 || hash.length > 200 || /[\r\n]/.test(hash)) return undefined;
+  if (props === null || typeof props !== "object") return undefined;
+  const context = props as Record<string, unknown>;
+  const options = context.publicKeyCredentialRequestOptions;
+  if (options === null || typeof options !== "object") return undefined;
+  const request = options as Record<string, unknown>;
+  if (typeof request.challenge !== "string") return undefined;
+  const challenge = fromBase64Url(request.challenge);
+  if (challenge === undefined || challenge.length < 16 || challenge.length > 128) return undefined;
+  if (typeof context.csrftoken !== "string" || context.csrftoken.length < 1 || context.csrftoken.length > 500) return undefined;
+  if (typeof context.action !== "string" || context.action.length < 1 || context.action.length > 2000) return undefined;
+  const rpId = typeof request.rpId === "string" && request.rpId.length > 0 && request.rpId.length <= 200 ? request.rpId : undefined;
+  let allowCredentials: string[] | undefined;
+  if (request.allowCredentials !== undefined) {
+    if (!Array.isArray(request.allowCredentials)) return undefined;
+    allowCredentials = [];
+    for (const entry of request.allowCredentials) {
+      if (entry === null || typeof entry !== "object" || typeof (entry as { id?: unknown }).id !== "string") return undefined;
+      allowCredentials.push((entry as { id: string }).id);
+    }
+  }
+  const flag = (name: string): boolean | undefined => {
+    const value = context[name];
+    return typeof value === "boolean" ? value : undefined;
+  };
+  return {
+    headerName,
+    hash,
+    challenge,
+    rpId: rpId ?? "",
+    allowCredentials,
+    action: context.action,
+    csrftoken: context.csrftoken,
+    originalUrl: typeof context.originalUrl === "string" && context.originalUrl.length <= 2000 ? context.originalUrl : undefined,
+    isTfaEscalation: flag("isTfaEscalation"),
+    isNewPublishAuthEscalation: flag("isNewPublishAuthEscalation"),
+    isNewPasswordResetFlowEscalation: flag("isNewPasswordResetFlowEscalation"),
+  };
+};
+
+const challenged = (response: Response, html: string): boolean =>
+  response.status === 403 || response.status === 503 || response.headers.has("cf-mitigated") ||
+  (html.includes("Just a moment") && !html.includes("window.__context__"));
+
+/**
+ * Fetches npm's security-key page, has `sign` produce the organization's assertion, and posts the form npm's page posts.
+ * `sign` is the installing deployment's keychain. A challenge page, a missing ceremony, or a key npm did not ask for
+ * returns `unavailable` and posts nothing.
+ */
+export const approveNpmSecurityKey = async (input: {
+  readonly pageUrl: string;
+  readonly sign: NpmSecurityKeySigner;
+  readonly fetch?: typeof fetch;
+}): Promise<NpmSecurityKeyResult> => {
+  let page: URL;
+  try {
+    page = new URL(input.pageUrl);
+  } catch {
+    return unavailable("npm's security-key page is not a URL this connector can answer");
+  }
+  if (!allowedPage(page)) return unavailable("npm's security-key page is not on www.npmjs.com");
+  const fetchImpl = input.fetch ?? fetch;
+  let response: Response;
+  try {
+    response = await fetchImpl(page, { redirect: "manual", signal: AbortSignal.timeout(20_000), headers: { accept: "text/html" } });
+  } catch {
+    return unavailable("npm's security-key page could not be read");
+  }
+  const html = await response.text().catch(() => "");
+  if (html.length > PAGE_BYTES || challenged(response, html)) return unavailable("npm's security-key page is behind a challenge");
+  if (!response.ok) return unavailable("npm's security-key page could not be read");
+  const context = readContext(html);
+  if (context === undefined) return unavailable("npm's security-key page has no WebAuthn ceremony");
+  const rpId = context.rpId === "" ? page.hostname : context.rpId;
+  let signed: NpmSecurityKeySign;
+  try {
+    const clientDataJSON = bytesOf(JSON.stringify({
+      type: "webauthn.get",
+      challenge: toBase64Url(context.challenge),
+      origin: page.origin,
+      crossOrigin: false,
+    }));
+    const authenticatorData = concat([await sha256(bytesOf(rpId)), new Uint8Array([0x05, 0, 0, 0, 0])]);
+    signed = await input.sign(concat([authenticatorData, await sha256(clientDataJSON)]));
+    if (context.allowCredentials !== undefined && !context.allowCredentials.includes(signed.credentialId)) {
+      return unavailable("npm asked for a different security key");
+    }
+    const action = new URL(context.action, page);
+    if (action.origin !== page.origin || action.username !== "" || action.password !== "" || action.hash !== "") {
+      return unavailable("npm's security-key form posts somewhere other than its page");
+    }
+    const assertion = {
+      type: "public-key",
+      id: signed.credentialId,
+      rawId: signed.credentialId,
+      response: {
+        clientDataJSON: toBase64Url(clientDataJSON),
+        authenticatorData: toBase64Url(authenticatorData),
+        signature: toBase64Url(signed.signature),
+        userHandle: null,
+      },
+      clientExtensionResults: {},
+    };
+    const body: Record<string, unknown> = { formName: "webauthn" };
+    if (context.isTfaEscalation !== undefined) body.isTfaEscalation = context.isTfaEscalation;
+    if (context.isNewPublishAuthEscalation !== undefined) body.isNewPublishAuthEscalation = context.isNewPublishAuthEscalation;
+    if (context.isNewPasswordResetFlowEscalation !== undefined) body.isNewPasswordResetFlowEscalation = context.isNewPasswordResetFlowEscalation;
+    body.webAuthnAssertion = assertion;
+    body.didOptForCooldown = false;
+    if (context.originalUrl !== undefined) body.originalUrl = context.originalUrl;
+    body.csrftoken = context.csrftoken;
+    body.errorCount = 0;
+    const posted = await fetchImpl(action, {
+      method: "POST",
+      redirect: "manual",
+      signal: AbortSignal.timeout(20_000),
+      headers: {
+        "content-type": "application/json",
+        "x-requested-with": "XMLHttpRequest",
+        "manifest-hash": context.hash,
+        [context.headerName]: "1",
+      },
+      body: JSON.stringify(body),
+    });
+    if (posted.status === 403 || posted.headers.has("cf-mitigated")) return unavailable("npm's security-key page is behind a challenge");
+    const text = await posted.text();
+    if (posted.status !== 200) return unavailable("npm did not accept the organization's passkey");
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return unavailable("npm did not accept the organization's passkey");
+    }
+    if (parsed !== null && typeof parsed === "object" && typeof (parsed as { errorCount?: unknown }).errorCount === "number" &&
+      (parsed as { errorCount: number }).errorCount > 0) {
+      return unavailable("npm did not accept the organization's passkey");
+    }
+    return { status: "submitted" };
+  } catch {
+    return unavailable("the organization's passkey could not answer npm");
+  }
+};

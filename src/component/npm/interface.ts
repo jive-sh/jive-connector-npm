@@ -27,8 +27,8 @@ export interface WriteAsAccount extends AsAccount {
 
 /**
  * npm wants its security key before this write. `pageUrl` is npm's page (`authUrl` on www.npmjs.com). `resultUrl` is
- * npm's `doneUrl`. This connector does not answer the key and does not send `npm-otp`. OpenSK answers the prompt
- * once that key is registered on the npm account, which is part of instantiating the connection.
+ * npm's `doneUrl`. This connector does not hold the key. It asks the organization's keychain to answer the page, then
+ * resubmits the write with the one-time result `doneUrl` returns, in the `npm-otp` header.
  */
 export interface SecondFactorRequired {
   readonly status: "secondFactorRequired";

@@ -20,6 +20,7 @@ import type * as npm_tarball from "../npm/tarball.js";
 import type * as npm_webLogin from "../npm/webLogin.js";
 import type * as organizations from "../organizations.js";
 import type * as packages from "../packages.js";
+import type * as passkeyReference from "../passkeyReference.js";
 import type * as placeholder from "../placeholder.js";
 import type * as publisherPlan from "../publisherPlan.js";
 import type * as resource from "../resource.js";
@@ -49,6 +50,7 @@ const fullApi: ApiFromModules<{
   "npm/webLogin": typeof npm_webLogin;
   organizations: typeof organizations;
   packages: typeof packages;
+  passkeyReference: typeof passkeyReference;
   placeholder: typeof placeholder;
   publisherPlan: typeof publisherPlan;
   resource: typeof resource;

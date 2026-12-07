@@ -157,20 +157,21 @@ describe("against a fake registry", () => {
       if (input.published) registry.publishedThrough.set(packageName, [id]);
     }
 
-    test("a new package answers personNeeded with npm's page, publishing nothing, and releases its claim", async () => {
+    test("a new package answers passkeyApproval with npm's page, publishing nothing, and releases its claim", async () => {
       const packageName = "@jive-sh/ensure-new";
       const publishes = registry.publishes.length;
-      const personNeeded = {
+      const passkeyApproval = {
         ok: true,
         value: {
-          status: "personNeeded",
+          status: "passkeyApproval",
           reason: `npm asks for its security key to publish ${packageName}'s placeholder`,
           url: "https://www.npmjs.com/auth/cli/approve-1",
+          rpId: "www.npmjs.com",
         },
       };
-      expect(await ensure(packageName, "repo-1")).toEqual(personNeeded);
+      expect(await ensure(packageName, "repo-1")).toEqual(passkeyApproval);
       // Not inProgress: the first call released its claim.
-      expect(await ensure(packageName, "repo-1")).toEqual(personNeeded);
+      expect(await ensure(packageName, "repo-1")).toEqual(passkeyApproval);
       expect(registry.publishes).toHaveLength(publishes);
     }, TIMEOUT);
 
@@ -254,7 +255,7 @@ describe("against a fake registry", () => {
     test("an unvalidated publisher Jive has no record of registering may have expired, so it is replaced: npm's page for the removal", async () => {
       maintainedWithPublisher("ensure-stale", "trust-stale", { published: false });
       const result = await ensure("ensure-stale", "repo-1");
-      expect(result).toMatchObject({ ok: true, value: { status: "personNeeded", reason: expect.stringContaining("remove trusted publisher trust-stale from ensure-stale") } });
+      expect(result).toMatchObject({ ok: true, value: { status: "passkeyApproval", rpId: "www.npmjs.com", reason: expect.stringContaining("remove trusted publisher trust-stale from ensure-stale") } });
       registry.securityKeyRequired = false;
       try {
         expect(await ensure("ensure-stale", "repo-1")).toMatchObject({ ok: true, value: { status: "ready" } });

@@ -41,4 +41,25 @@ export default defineSchema({
     codeRepositoryId: v.string(),
     publisherAttempts: v.array(publisherAttempt),
   }).index("by_package_name", ["packageName"]),
+
+  /**
+   * The organization's keychain reference for npm, one per organization. The private key stays on the organization
+   * server. A write that needs npm's security key triggers approval through this reference.
+   */
+  passkeyReferences: defineTable({
+    organization: v.string(),
+    passkeyId: v.string(),
+  }).index("by_organization", ["organization"]),
+
+  /** npm's page and poll URL for a write waiting on the organization's passkey. One per package. */
+  passkeyApprovals: defineTable({
+    packageName: v.string(),
+    pageUrl: v.string(),
+    pollUrl: v.string(),
+    reason: v.string(),
+    rpId: v.string(),
+    passkeyId: v.optional(v.string()),
+    /** Which write the next call retries with the one-time result: changing access, or provisioning the package. */
+    write: v.union(v.literal("access"), v.literal("provision")),
+  }).index("by_package_name", ["packageName"]),
 });

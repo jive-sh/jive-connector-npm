@@ -1,4 +1,5 @@
-import { endWebSession } from "./npm/webLogin";
+import { submitOrgPasskey } from "./npm/orgPasskey";
+import { endWebSession, pollWebApproval, webApproval } from "./npm/webLogin";
 import { Effect, Option, pipe } from "effect";
 import type { ConnectorSystem, SystemCall, SystemFailure } from "jive-abstract-connector";
 import type { packageRegistry } from "jive-abstract-connector-package-registry";
@@ -9,7 +10,7 @@ import { internal } from "./_generated/api";
 import { env } from "./_generated/server";
 import { GITHUB_ACTIONS_JWKS_URL, githubKeySet, verifyIdToken } from "./npm/githubIdToken";
 import { npmRegistryLayer } from "./npm/impl";
-import { NpmRegistry, RegistryRequestFailed } from "./npm/interface";
+import { NpmRegistry, RegistryRequestFailed, type SecondFactorRequired, type WriteAnswer } from "./npm/interface";
 import { isOrganizationName, isPackageName } from "./npm/names";
 import { PLACEHOLDER_VERSION, placeholderDescription } from "./placeholder";
 import { sameClaims } from "./claims";
@@ -30,6 +31,8 @@ const NPM_REGISTRY_URL = "https://registry.npmjs.org";
 export interface NpmToken extends Account {
   readonly endable: boolean;
   readonly sessionExpiresAt?: number;
+  /** The organization's keychain reference for www.npmjs.com, when the connection has one. */
+  readonly passkeyId?: string;
 }
 
 /** How long a provisioning's claim on a package lasts before another caller may take it over. */
@@ -38,6 +41,8 @@ const CLAIM_MS = 5 * 60 * 1000;
 const RETRY_AFTER_SECONDS = 10;
 /** npm makes an organization only in its own web pages. */
 const CREATE_ORGANIZATION_URL = "https://www.npmjs.com/org/create";
+/** The site whose passkey the organization keychain holds for npm. */
+const NPM_RP_ID = "www.npmjs.com";
 
 const failure = (message: string): SystemFailure => ({ _tag: "SystemFailure", message });
 
@@ -63,11 +68,120 @@ const inProgress = { status: "inProgress" as const, retryAfterSeconds: RETRY_AFT
 
 const pinnedName = () => refused("npm exposes no immutable resource id to compare with this grant");
 
-const personNeeded = (operation: string, page: { readonly pageUrl: string }) => ({
-  status: "personNeeded" as const,
+/** What the organization's keychain is asked to approve. The connector keeps the reference, not the key. */
+type PasskeyApproval = {
+  readonly status: "passkeyApproval";
+  readonly reason: string;
+  readonly url: string;
+  readonly rpId: string;
+  readonly passkeyId?: string;
+};
+
+const passkeyApproval = (operation: string, pageUrl: string, passkeyId: string | undefined): PasskeyApproval => ({
+  status: "passkeyApproval",
   reason: `npm asks for its security key to ${operation}`,
-  url: page.pageUrl,
+  url: pageUrl,
+  rpId: NPM_RP_ID,
+  ...(passkeyId === undefined ? {} : { passkeyId }),
 });
+
+/** The reference on the credential, or the one the installing app noted for the organization. */
+const passkeyIdOf = (call: ResourceCall): Effect.Effect<string | undefined, SystemFailure> =>
+  Effect.gen(function* () {
+    if (call.token.passkeyId !== undefined) return call.token.passkeyId;
+    return (yield* run(() => call.ctx.runQuery(internal.passkeyReference.forOrganization, { organization: call.caller.organization }))) ?? undefined;
+  });
+
+/**
+ * Asks the installing deployment to sign npm's page with the organization's passkey, then reads the one-time result.
+ * When that cannot be finished, the page stays for the next call. The connector does not hold the key.
+ */
+type PasskeyWrite = "access" | "provision";
+
+const withSecurityKey = <A>(
+  call: ResourceCall,
+  packageName: string,
+  operation: string,
+  write: PasskeyWrite,
+  first: WriteAnswer<A>,
+  again: (otp: string) => Effect.Effect<WriteAnswer<A>, RegistryRequestFailed, NpmRegistry>,
+): Effect.Effect<{ readonly status: "done"; readonly value: A } | PasskeyApproval, SystemFailure | RegistryRequestFailed, NpmRegistry> =>
+  Effect.gen(function* () {
+    if (first.status !== "secondFactorRequired") return first;
+    const page: SecondFactorRequired = first;
+    const approval = yield* approveWithPasskey(call, packageName, operation, write, page);
+    const accepted = webApproval(page.pageUrl, page.resultUrl, env.NPM_REGISTRY_URL ?? NPM_REGISTRY_URL);
+    if (accepted === null) return approval;
+    const submitted = yield* run(async () => {
+      try {
+        return await submitOrgPasskey(call.caller.organization, page.pageUrl);
+      } catch {
+        return false;
+      }
+    });
+    if (!submitted) return approval;
+    const polled = yield* run(() => pollWebApproval(accepted.poll, env.NPM_REGISTRY_URL));
+    if (polled.status !== "approved") return approval;
+    yield* run(() => call.ctx.runMutation(internal.resource.forgetPasskeyApproval, { packageName }));
+    const retried = yield* again(polled.otp);
+    if (retried.status === "secondFactorRequired") return yield* approveWithPasskey(call, packageName, operation, write, retried);
+    return retried;
+  });
+
+const approveWithPasskey = (
+  call: ResourceCall,
+  packageName: string,
+  operation: string,
+  write: PasskeyWrite,
+  page: { readonly pageUrl: string; readonly resultUrl: string },
+): Effect.Effect<PasskeyApproval, SystemFailure> =>
+  Effect.gen(function* () {
+    const passkeyId = yield* passkeyIdOf(call);
+    const approval = passkeyApproval(operation, page.pageUrl, passkeyId);
+    const accepted = webApproval(page.pageUrl, page.resultUrl, env.NPM_REGISTRY_URL ?? NPM_REGISTRY_URL);
+    if (accepted !== null) {
+      yield* run(() => call.ctx.runMutation(internal.resource.rememberPasskeyApproval, {
+        packageName,
+        pageUrl: accepted.page,
+        pollUrl: accepted.poll,
+        reason: approval.reason,
+        rpId: NPM_RP_ID,
+        write,
+        ...(passkeyId === undefined ? {} : { passkeyId }),
+      }));
+    }
+    return approval;
+  });
+
+/**
+ * An approval the previous call left open for this write: still waiting, a one-time result to retry with, or nothing.
+ * A pending approval for the other write is left in place.
+ */
+const resumePasskey = (
+  call: ResourceCall,
+  packageName: string,
+  write: PasskeyWrite,
+): Effect.Effect<{ readonly otp?: string; readonly waiting?: PasskeyApproval }, SystemFailure> =>
+  Effect.gen(function* () {
+    const pending = yield* run(() => call.ctx.runQuery(internal.resource.passkeyApprovalFor, { packageName }));
+    if (pending === null || pending.write !== write) return {};
+    const polled = yield* Effect.tryPromise({
+      try: () => pollWebApproval(pending.pollUrl, env.NPM_REGISTRY_URL),
+      catch: () => failure("npm's approval could not be read"),
+    });
+    if (polled.status === "pending") {
+      const passkeyId = pending.passkeyId ?? (yield* passkeyIdOf(call));
+      return { waiting: {
+        status: "passkeyApproval",
+        reason: pending.reason,
+        url: pending.pageUrl,
+        rpId: pending.rpId,
+        ...(passkeyId === undefined ? {} : { passkeyId }),
+      } };
+    }
+    yield* run(() => call.ctx.runMutation(internal.resource.forgetPasskeyApproval, { packageName }));
+    return polled.status === "approved" ? { otp: polled.otp } : {};
+  });
 
 const notAName = (packageName: string) => refused(`${JSON.stringify(packageName)} isn't a name npm gives a package`);
 
@@ -98,7 +212,7 @@ const knownPublishers = (listed: ReadonlyArray<TrustedPublisher>): ReadonlyArray
 type Outcome =
   | { readonly status: "provisioned"; readonly registeredPublishers: Array<{ environment: string; registeredAt: number }>; readonly publishers: ReadonlyArray<KnownPublisher> }
   | typeof inProgress
-  | { readonly status: "personNeeded"; readonly reason: string; readonly url: string }
+  | PasskeyApproval
   | { readonly status: "refused"; readonly reason: string };
 
 const claimsOf = (publisher: Publisher): TrustedPublisherClaims => ({
@@ -121,6 +235,8 @@ const ensurePublishers = (input: {
   readonly pendingAttempts: ReadonlyArray<PublisherAttempt>;
   readonly prepareWrite: (publisher?: PublisherAttempt) => Effect.Effect<boolean, SystemFailure>;
   readonly now: number;
+  readonly otp?: string;
+  readonly call: ResourceCall;
 }): Effect.Effect<Outcome, RegistryRequestFailed | SystemFailure, NpmRegistry> =>
   Effect.gen(function* () {
     const npm = yield* NpmRegistry;
@@ -145,13 +261,21 @@ const ensurePublishers = (input: {
       }
       for (const id of plan.removeIds) {
         if (!(yield* input.prepareWrite())) return inProgress;
-        const removed = yield* npm.removeTrustedPublisher({ packageName, id, account });
-        if (removed.status === "secondFactorRequired") return personNeeded(`remove trusted publisher ${id} from ${packageName}`, removed);
+        const removed = yield* withSecurityKey(
+          input.call, packageName, `remove trusted publisher ${id} from ${packageName}`, "provision",
+          yield* npm.removeTrustedPublisher({ packageName, id, account, otp: input.otp }),
+          (otp) => Effect.gen(function* () { return yield* npm.removeTrustedPublisher({ packageName, id, account, otp }); }),
+        );
+        if (removed.status !== "done") return removed;
       }
       const startedAt = Date.now();
       if (!(yield* input.prepareWrite({ claims, startedAt }))) return inProgress;
-      const added = yield* npm.addTrustedPublisher({ packageName, account, claims });
-      if (added.status === "secondFactorRequired") return personNeeded(`register a trusted publisher on ${packageName}`, added);
+      const added = yield* withSecurityKey(
+        input.call, packageName, `register a trusted publisher on ${packageName}`, "provision",
+        yield* npm.addTrustedPublisher({ packageName, account, claims, otp: input.otp }),
+        (otp) => Effect.gen(function* () { return yield* npm.addTrustedPublisher({ packageName, account, claims, otp }); }),
+      );
+      if (added.status !== "done") return added;
       registered.push({ environment: publisher.environment, registeredAt: startedAt });
       known.push({ ...publisher, status: "unvalidated" });
     }
@@ -190,6 +314,9 @@ const provisionOwned = (call: ResourceCall, input: {
       return { status: "ready" as const, resource: resourceOf({ name: packageName, access: input.access,
         publishers: input.publishers.map((publisher) => ({ ...publisher, status: "unvalidated" as const })) }) };
     }
+    const resumed = yield* resumePasskey(call, packageName, "provision");
+    if (resumed.waiting !== undefined) return resumed.waiting;
+    const otp = resumed.otp;
     const holder = crypto.randomUUID();
     const claimed = yield* run(() => ctx.runMutation(internal.resource.claim, { packageName, holder, expiresInMs: CLAIM_MS }));
     if (!claimed) return inProgress;
@@ -209,14 +336,22 @@ const provisionOwned = (call: ResourceCall, input: {
         if (reservation === "boundElsewhere") return notBoundHere(packageName);
         if (Option.isNone(maintainers)) {
           if (!(yield* prepareWrite())) return inProgress;
-          const published = yield* npm.publishPlaceholder({
-            packageName, account: token, access: input.access, version: PLACEHOLDER_VERSION, description: placeholderDescription(packageName),
-          });
-          if (published.status === "secondFactorRequired") return personNeeded(`publish ${packageName}'s placeholder`, published);
+          const published = yield* withSecurityKey(
+            call, packageName, `publish ${packageName}'s placeholder`, "provision",
+            yield* npm.publishPlaceholder({
+              packageName, account: token, access: input.access, version: PLACEHOLDER_VERSION, description: placeholderDescription(packageName), otp,
+            }),
+            (oneTime) => Effect.gen(function* () {
+              return yield* npm.publishPlaceholder({
+                packageName, account: token, access: input.access, version: PLACEHOLDER_VERSION, description: placeholderDescription(packageName), otp: oneTime,
+              });
+            }),
+          );
+          if (published.status !== "done") return published;
         }
         const ready = yield* run(() => ctx.runQuery(internal.resource.packageRecord, { packageName }));
         return yield* ensurePublishers({
-          packageName, account: token, publishers: input.publishers, now: Date.now(), prepareWrite,
+          packageName, account: token, publishers: input.publishers, now: Date.now(), prepareWrite, otp, call,
           pendingAttempts: reservation.publisherAttempts,
           registeredAt: (environment) => Option.fromUndefinedOr(ready?.trustedPublishers.find((entry) => entry.environment === environment)?.registeredAt),
         });
@@ -353,8 +488,17 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
         if (!boundHere(record, maybeRepository.value)) return notBoundHere(id);
         const { access, publishers } = changes;
         if (access !== undefined) {
-          const changed = yield* onNpm(Effect.gen(function* () { return yield* (yield* NpmRegistry).setAccess({ packageName: id, account: token, access }); }));
-          if (changed.status === "secondFactorRequired") return personNeeded(`change the access of ${id}`, changed);
+          const resumed = yield* resumePasskey(input, id, "access");
+          if (resumed.waiting !== undefined) return resumed.waiting;
+          const changed = yield* onNpm(Effect.gen(function* () {
+            const npm = yield* NpmRegistry;
+            return yield* withSecurityKey(
+              input, id, `change the access of ${id}`, "access",
+              yield* npm.setAccess({ packageName: id, account: token, access, otp: resumed.otp }),
+              (otp) => Effect.gen(function* () { return yield* npm.setAccess({ packageName: id, account: token, access, otp }); }),
+            );
+          }));
+          if (changed.status !== "done") return changed;
         }
         const current = access ?? (yield* onNpm(Effect.gen(function* () { return yield* (yield* NpmRegistry).access({ packageName: id, account: token }); })));
         if (publishers !== undefined) return yield* provisionOwned(input, { packageName: id, access: current, publishers });

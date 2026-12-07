@@ -7,6 +7,7 @@ import type { Doc, Id } from "./_generated/dataModel";
 import { action, env, internalAction, type ActionCtx } from "./_generated/server";
 import { npmRegistryLayer } from "./npm/impl";
 import { NpmRegistry, type SecondFactorRequired } from "./npm/interface";
+import { submitOrgPasskey } from "./npm/orgPasskey";
 import { beginWebLogin, endWebSession, pollWebApproval, pollWebLogin, webApproval } from "./npm/webLogin";
 import { trustSetupArgs, trustSetupReply, trustTarget, type TrustSetupReply, type TrustTarget } from "./trustState";
 
@@ -19,7 +20,7 @@ const npm = <A, E>(effect: Effect.Effect<A, E, NpmRegistry>) =>
 
 type Phase = "inspect" | "add" | "verify";
 type State =
-  | { kind: "login"; page: string; login: string; notBefore: number }
+  | { kind: "login"; page: string; login: string; notBefore: number; securityKeyAttempted?: boolean }
   | { kind: "trust"; token: string; index: number; phase: Phase; notBefore: number; approval?: { page: string; poll: string } };
 type RequestRow = Doc<"trustRequests">;
 const requestArgs = { ...trustSetupArgs, requestId: v.id("trustRequests") };
@@ -102,9 +103,14 @@ async function resume(ctx: ActionCtx, row: RequestRow, leaseId: string, state: S
   };
   if (Date.now() < state.notBefore) return saveState(ctx, row, leaseId, state);
   if (state.kind === "login") {
-    const login = await pollWebLogin(state.login, registry());
+    let current = state;
+    if (current.securityKeyAttempted !== true) {
+      await submitOrgPasskey(row.organization, current.page).catch(() => false);
+      current = { ...current, securityKeyAttempted: true };
+    }
+    const login = await pollWebLogin(current.login, registry());
     if (login.status === "expired") return stop("The npm approval session expired.");
-    if (login.status === "pending") return saveState(ctx, row, leaseId, { ...state, notBefore: Date.now() + LOGIN_POLL_MS + login.extraMs });
+    if (login.status === "pending") return saveState(ctx, row, leaseId, { ...current, notBefore: Date.now() + LOGIN_POLL_MS + login.extraMs });
     const name = await npm(Effect.gen(function* () { return yield* (yield* NpmRegistry).username({ token: login.token }); })).catch(() => null);
     if (name?.toLowerCase() !== row.account.toLowerCase()) {
       await revoke(login.token);
@@ -130,20 +136,30 @@ async function resume(ctx: ActionCtx, row: RequestRow, leaseId: string, state: S
     if (result.status === "expired") return stop("The npm approval expired.");
     otp = result.otp;
   }
-  const input = { packageName: target.packageName, claims: publisher(target), account, otp };
-  // An add is always followed by a fresh read of the exact tuple and direct-publish permission.
-  const result = await npm(Effect.gen(function* () {
+  const ask = (oneTime?: string) => npm(Effect.gen(function* () {
     const service = yield* NpmRegistry;
+    const input = { packageName: target.packageName, claims: publisher(target), account, ...(oneTime === undefined ? {} : { otp: oneTime }) };
     if (state.phase === "add") return yield* service.addTrustedPublisher(input);
     return yield* service.hasTrustedPublisher(input);
   }));
+  // An add is always followed by a fresh read of the exact tuple and direct-publish permission.
+  let result = await ask(otp);
   const again = (phase: Phase, index = state.index) =>
     saveState(ctx, row, leaseId, { ...state, phase, index, approval: undefined, notBefore: Date.now() + POLL_MS });
   if (result.status === "secondFactorRequired") {
     const page = result as SecondFactorRequired;
     const approval = webApproval(page.pageUrl, page.resultUrl, registry());
-    return approval === null ? stop("npm returned an unsupported approval step.")
-      : saveState(ctx, row, leaseId, { ...state, approval, notBefore: Date.now() + LOGIN_POLL_MS });
+    if (approval === null) return stop("npm returned an unsupported approval step.");
+    const submitted = await submitOrgPasskey(row.organization, approval.page).catch(() => false);
+    if (submitted) {
+      const polled = await pollWebApproval(approval.poll, registry());
+      if (polled.status === "approved") result = await ask(polled.otp);
+    }
+    if (result.status === "secondFactorRequired") {
+      const passkeyId = await ctx.runQuery(internal.passkeyReference.forOrganization, { organization: row.organization });
+      return saveState(ctx, row, leaseId, { ...state, approval, notBefore: Date.now() + LOGIN_POLL_MS })
+        .then((reply) => reply.status === "waiting" ? { ...reply, rpId: "www.npmjs.com", ...(passkeyId === null ? {} : { passkeyId }) } : reply);
+    }
   }
   if (state.phase === "add") return again("verify");
   if (result.value === false) return state.phase === "verify" ? stop("npm did not confirm the trusted publisher.") : again("add");

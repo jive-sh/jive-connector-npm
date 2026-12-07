@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { convexTest } from "convex-test";
 import { makeFunctionReference } from "convex/server";
+import * as passkeyReference from "../src/component/passkeyReference";
 import schema from "../src/component/schema";
 import * as trustData from "../src/component/trustData";
 import * as trustSetup from "../src/component/trustSetup";
@@ -14,6 +15,7 @@ const enroll = makeFunctionReference<"mutation", any, number>("trustData:ensureA
 test("one npm web approval sets up and verifies the exact granted batch", async () => {
   const t = convexTest(schema, {
     "/convex/_generated/api.js": async () => ({}),
+    "/convex/passkeyReference.ts": async () => passkeyReference,
     "/convex/trustData.ts": async () => trustData,
     "/convex/trustSetup.ts": async () => trustSetup,
   });
