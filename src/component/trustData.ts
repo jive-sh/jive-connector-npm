@@ -77,15 +77,15 @@ export const ensureAuditedGrants = mutation({
   },
 });
 
-async function activeRequest(ctx: QueryCtx, organization: string) {
+async function activeRequest(ctx: QueryCtx, organization: string, firstRelease?: true) {
   const rows = await ctx.db.query("trustRequests").withIndex("by_organization", (q) => q.eq("organization", organization)).collect();
-  return rows.find((row) => row.expiresAt > Date.now()) ?? null;
+  return rows.find((row) => row.firstRelease === firstRelease && row.expiresAt > Date.now()) ?? null;
 }
 
 export const active = query({
   args: trustSetupArgs,
   handler: async (ctx, args) => {
-    const row = await activeRequest(ctx, args.organization);
+    const row = await activeRequest(ctx, args.organization, args.firstRelease);
     return row?.owner === args.owner && row.connection === args.connection ? row._id : null;
   },
 });
@@ -93,7 +93,8 @@ export const active = query({
 export const install = internalMutation({
   args: trustRequest,
   handler: async (ctx, args) => {
-    if (await activeRequest(ctx, args.organization) !== null) return null;
+    if (await activeRequest(ctx, args.organization, args.firstRelease) !== null) return null;
+    if (args.firstRelease && args.targets.length !== 1) return null;
     const id = ctx.db.normalizeId("connections", args.connection);
     const connection = id === null ? null : await ctx.db.get(id);
     if (connection?.organization !== args.organization || connection.account.name !== args.account) return null;
@@ -117,7 +118,8 @@ export const lock = internalMutation({
   args: { ...requestArgs, leaseId: v.string() },
   handler: async (ctx, args) => {
     const row = await ctx.db.get(args.requestId);
-    if (row === null || row.owner !== args.owner || row.connection !== args.connection || row.organization !== args.organization) return null;
+    if (row === null || row.owner !== args.owner || row.connection !== args.connection ||
+      row.organization !== args.organization || row.firstRelease !== args.firstRelease) return null;
     const now = Date.now();
     if (row.expiresAt <= now) return null;
     if (row.lease !== undefined && row.lease.until > now) return { locked: false as const, account: row.account, count: row.targets.length };

@@ -58,6 +58,8 @@ For each publish invocation, the server calls `connection.issue` with the verifi
 
 A missing or invalid identity returns `refused`. A verified job whose package has no accepting publisher returns `unavailable`. Either result stops that publish. The component uses the connected account to provision a new package and to register or renew publishers. [npm trusted publishing documentation](https://docs.npmjs.com/trusted-publishers/)
 
+An installing organization can use `trustSetup` with `firstRelease: true` for one package with an exact repository publish grant. This starts a separate owner approval session. After npm signs in the owner, the component checks that the package is missing, reserves its name for that repository, and uses the sealed web session to publish `0.0.0`. On a retry it resumes a package already published under that reservation. The usual publisher registration and readback follow. The owner-facing wrapper must pin the target and pass the same `firstRelease` flag to start, poll, and cancel.
+
 ## Verify locally
 
 The component tests use in-memory Convex and a loopback registry and signing key set. They cover permission checks, repository binding, retained rows, provisioning claims, and exchange results. The example app installs the packed component through the `jive-connector-package-registry` audit hook.

@@ -8,7 +8,7 @@ export const trustTarget = v.object({
 });
 export type TrustTarget = Infer<typeof trustTarget>;
 
-export const trustSetupArgs = { organization: v.string(), owner: v.string(), connection: v.string() };
+export const trustSetupArgs = { organization: v.string(), owner: v.string(), connection: v.string(), firstRelease: v.optional(v.literal(true)) };
 export const sealedState = v.object({ keyVersion: v.number(), sealed: v.string() });
 export const trustRequest = {
   ...trustSetupArgs,

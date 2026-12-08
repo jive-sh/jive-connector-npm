@@ -463,7 +463,12 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       active: FunctionReference<
         "query",
         "internal",
-        { connection: string; organization: string; owner: string },
+        {
+          connection: string;
+          firstRelease?: true;
+          organization: string;
+          owner: string;
+        },
         any,
         Name
       >;
@@ -506,6 +511,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           connection: string;
+          firstRelease?: true;
           organization: string;
           owner: string;
           requestId: string;
@@ -518,6 +524,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           connection: string;
+          firstRelease?: true;
           organization: string;
           owner: string;
           permitted: Array<{
@@ -554,6 +561,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           connection: string;
+          firstRelease?: true;
           organization: string;
           owner: string;
           targets: Array<{

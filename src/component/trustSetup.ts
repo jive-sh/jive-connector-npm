@@ -1,5 +1,5 @@
 import { v } from "convex/values";
-import { Effect } from "effect";
+import { Effect, Option } from "effect";
 import { open, seal } from "jive-abstract-connector";
 import { PIPELINE_WORKFLOW_FILE } from "../oidc";
 import { api, internal } from "./_generated/api";
@@ -9,7 +9,9 @@ import { npmRegistryLayer } from "./npm/impl";
 import { NpmRegistry, type SecondFactorRequired } from "./npm/interface";
 import { submitOrgPasskey } from "./npm/orgPasskey";
 import { beginWebLogin, endWebSession, pollWebApproval, pollWebLogin, webApproval } from "./npm/webLogin";
+import { PLACEHOLDER_VERSION, placeholderDescription } from "./placeholder";
 import { trustSetupArgs, trustSetupReply, trustTarget, type TrustSetupReply, type TrustTarget } from "./trustState";
+import type { Account } from "./validators";
 
 const TTL = 15 * 60_000;
 const POLL_MS = 2000;
@@ -18,7 +20,7 @@ const registry = () => env.NPM_REGISTRY_URL ?? "https://registry.npmjs.org";
 const npm = <A, E>(effect: Effect.Effect<A, E, NpmRegistry>) =>
   Effect.runPromise(effect.pipe(Effect.provide(npmRegistryLayer(registry()))));
 
-type Phase = "inspect" | "add" | "verify";
+type Phase = "placeholder" | "inspect" | "add" | "verify";
 type State =
   | { kind: "login"; page: string; login: string; notBefore: number; securityKeyAttempted?: boolean }
   | { kind: "trust"; token: string; index: number; phase: Phase; notBefore: number; approval?: { page: string; poll: string } };
@@ -32,8 +34,9 @@ const waiting = (row: RequestRow, state: State, page: string): TrustSetupReply =
   ({ status: "waiting", requestId: row._id, account: row.account, count: row.targets.length, url: page,
     pollAfterMs: Math.max(POLL_MS, state.notBefore - Date.now()) });
 
-const binding = (input: Pick<RequestRow, "organization" | "owner" | "connection" | "expiresAt">) =>
-  JSON.stringify(["npm-trust", input.organization, input.owner, input.connection, input.expiresAt]);
+const binding = (input: Pick<RequestRow, "organization" | "owner" | "connection" | "expiresAt" | "firstRelease">) =>
+  JSON.stringify(["npm-trust", input.organization, input.owner, input.connection, input.expiresAt,
+    ...(input.firstRelease ? ["first-release"] : [])]);
 
 async function saveState(ctx: ActionCtx, row: RequestRow, leaseId: string, state: State): Promise<TrustSetupReply> {
   const secret = await seal(env.CONNECTION_KEY, JSON.stringify(state), binding(row));
@@ -73,7 +76,7 @@ export const start = action({
   args: { ...trustSetupArgs, targets: v.array(trustTarget) },
   returns: trustSetupReply,
   handler: async (ctx, args): Promise<TrustSetupReply> => {
-    if (args.targets.length === 0 || args.targets.length > 80 ||
+    if (args.targets.length === 0 || args.targets.length > 80 || (args.firstRelease && args.targets.length !== 1) ||
       new Set(args.targets.map(({ packageName }) => packageName)).size !== args.targets.length) return refused("The npm package list changed. Try again.");
     const { targets, ...identity } = args;
     const prior = await ctx.runQuery(api.trustData.active, identity);
@@ -96,6 +99,36 @@ export const start = action({
 const publisher = (target: TrustTarget) =>
   ({ provider: "github" as const, repository: target.repository, workflowFile: PIPELINE_WORKFLOW_FILE, environment: target.environment });
 
+async function publishPlaceholder(ctx: ActionCtx, target: TrustTarget, account: Account, username: string, otp?: string) {
+  const { packageName, repositoryId: codeRepositoryId } = target;
+  const claim = { packageName, codeRepositoryId, holder: crypto.randomUUID() };
+  if (!await ctx.runMutation(internal.resource.claim, { packageName, holder: claim.holder, expiresInMs: 75_000 })) {
+    return { status: "retry" as const };
+  }
+  try {
+    const maintainers = await npm(Effect.gen(function* () {
+      return yield* (yield* NpmRegistry).maintainers(packageName);
+    }));
+    if (Option.isSome(maintainers)) {
+      // A previous call may have published before its reply was recorded. Resume only our reservation.
+      const bound = await ctx.runQuery(internal.resource.packageOwner, { packageName });
+      return bound === codeRepositoryId && maintainers.value.some((name) => name.toLowerCase() === username.toLowerCase())
+        ? { status: "done" as const }
+        : { status: "refused" as const };
+    }
+    const reserved = await ctx.runMutation(internal.resource.reservePackage, claim);
+    if (reserved === "boundElsewhere") return { status: "refused" as const };
+    if (reserved === "claimLost" || !await ctx.runMutation(internal.resource.prepareWrite, claim)) return { status: "retry" as const };
+    return await npm(Effect.gen(function* () {
+      return yield* (yield* NpmRegistry).publishPlaceholder({
+        packageName, account, access: "public", version: PLACEHOLDER_VERSION, description: placeholderDescription(packageName), otp,
+      });
+    }));
+  } finally {
+    await ctx.runMutation(internal.resource.release, { packageName, holder: claim.holder });
+  }
+}
+
 async function resume(ctx: ActionCtx, row: RequestRow, leaseId: string, state: State, permitted: TrustTarget[]): Promise<TrustSetupReply> {
   const stop = async (reason: string) => {
     await end(ctx, row, leaseId, state);
@@ -116,7 +149,8 @@ async function resume(ctx: ActionCtx, row: RequestRow, leaseId: string, state: S
       await revoke(login.token);
       return stop("Sign in to the npm account shown in Connectors.");
     }
-    return saveState(ctx, row, leaseId, { kind: "trust", token: login.token, index: 0, phase: "inspect", notBefore: Date.now() });
+    return saveState(ctx, row, leaseId, { kind: "trust", token: login.token, index: 0,
+      phase: row.firstRelease ? "placeholder" : "inspect", notBefore: Date.now() });
   }
   const target = row.targets[state.index];
   if (target === undefined) {
@@ -136,12 +170,15 @@ async function resume(ctx: ActionCtx, row: RequestRow, leaseId: string, state: S
     if (result.status === "expired") return stop("The npm approval expired.");
     otp = result.otp;
   }
-  const ask = (oneTime?: string) => npm(Effect.gen(function* () {
-    const service = yield* NpmRegistry;
-    const input = { packageName: target.packageName, claims: publisher(target), account, ...(oneTime === undefined ? {} : { otp: oneTime }) };
-    if (state.phase === "add") return yield* service.addTrustedPublisher(input);
-    return yield* service.hasTrustedPublisher(input);
-  }));
+  const ask = (oneTime?: string) => {
+    if (state.phase === "placeholder") return publishPlaceholder(ctx, target, account, row.account, oneTime);
+    return npm(Effect.gen(function* () {
+      const service = yield* NpmRegistry;
+      const input = { packageName: target.packageName, claims: publisher(target), account, ...(oneTime === undefined ? {} : { otp: oneTime }) };
+      if (state.phase === "add") return yield* service.addTrustedPublisher(input);
+      return yield* service.hasTrustedPublisher(input);
+    }));
+  };
   // An add is always followed by a fresh read of the exact tuple and direct-publish permission.
   let result = await ask(otp);
   const again = (phase: Phase, index = state.index) =>
@@ -161,8 +198,11 @@ async function resume(ctx: ActionCtx, row: RequestRow, leaseId: string, state: S
         .then((reply) => reply.status === "waiting" ? { ...reply, rpId: "www.npmjs.com", ...(passkeyId === null ? {} : { passkeyId }) } : reply);
     }
   }
+  if (result.status === "refused") return stop("That npm package already exists outside this repository's reservation.");
+  if (result.status === "retry") return again(state.phase);
+  if (state.phase === "placeholder") return again("inspect");
   if (state.phase === "add") return again("verify");
-  if (result.value === false) return state.phase === "verify" ? stop("npm did not confirm the trusted publisher.") : again("add");
+  if ("value" in result && result.value === false) return state.phase === "verify" ? stop("npm did not confirm the trusted publisher.") : again("add");
   if (!await ctx.runMutation(internal.trustData.record, { requestId: row._id, leaseId, target })) return stop("The npm publish grant changed. Try again.");
   return again("inspect", state.index + 1);
 }
