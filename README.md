@@ -120,7 +120,7 @@ An organization server built on `jive-abstract-organization`'s `installConnector
 ```diff
  // package.json
 -"jive-connector-package-registry-npm": "0.8.1",
-+"jive-connector-npm": "0.1.0",
++"jive-connector-npm": "0.2.1",
 
  // convex.config.ts: the components key, the mount name, stays packageRegistryNpm
 -import npm from "jive-connector-package-registry-npm/convex.config.js"
