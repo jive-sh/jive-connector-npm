@@ -1,9 +1,10 @@
 import type { DeviceCodeGrant } from "jive-abstract-connector";
+import { NPM_SESSION_MINUTES } from "./credential";
 
 export const NPM_LOGIN_ORIGIN = "https://www.npmjs.com";
 const NPM_REGISTRY = "https://registry.npmjs.org";
 const LOGIN_WINDOW_MS = 10 * 60 * 1000;
-const SESSION_MS = 2 * 60 * 60 * 1000;
+const SESSION_MS = NPM_SESSION_MINUTES * 60 * 1000;
 const POLL_MS = 5000;
 export type WebLoginAnswer = { status: "pending"; extraMs: number }
   | { status: "expired" }

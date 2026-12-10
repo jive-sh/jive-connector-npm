@@ -161,3 +161,22 @@ test("the first release has its own approval and publishes the placeholder befor
     else process.env.NPM_REGISTRY_URL = prevRegistry;
   }
 });
+
+test("a connection whose sign-in checked only organizations can't start package trust or seed publish grants", async () => {
+  const t = convexTest(schema, {
+    "/convex/_generated/api.js": async () => ({}),
+    "/convex/trustData.ts": async () => trustData,
+  });
+  const organization = "fixture-org";
+  const connection = await t.run(({ db }) => db.insert("connections", {
+    organization, system: "npm", account: { id: "owner", name: "owner" }, reach: ["*"], sealed: "unused",
+    keyVersion: 1, expiresAt: null, refreshable: false, refreshLockedUntil: 0, connectedAt: Date.now(),
+    resources: [{ provider: "package-registry", resourceType: "organization" }],
+  }));
+  const args = { organization, connection, targets: [{
+    packageName: "fixture", repositoryId: "10", repository: { owner: "fixture", name: "fixture" }, environment: "latest",
+  }] };
+  expect(await t.query(makeFunctionReference<"query">("trustData:connectedAccount"), { organization, connection })).toBeNull();
+  expect(await t.query(list, args)).toEqual([]);
+  await expect(t.mutation(enroll, args)).rejects.toThrow("The audited npm package grants are unavailable.");
+});

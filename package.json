@@ -1,25 +1,25 @@
 {
   "$schema": "./package.schema.json",
-  "name": "jive-connector-package-registry-npm",
+  "name": "jive-connector-npm",
   "description": "The npm connector: sealed accounts, granted package provisioning, trusted publishers and per-package OIDC publish tokens.",
-  "version": "0.8.1",
+  "version": "0.1.0",
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "jive:cicd:get-config": "jive-connector-package-registry cicd get-config",
-    "jive:cicd:build": "jive-connector-package-registry cicd build",
-    "jive:cicd:audit": "jive-connector-package-registry cicd audit && bun test",
-    "jive:cicd:deploy:plan": "jive-connector-package-registry cicd deploy-plan",
-    "jive:cicd:upload-artifacts": "jive-connector-package-registry cicd upload-artifacts",
-    "jive:cicd:deploy": "jive-connector-package-registry cicd deploy",
-    "codegen": "jive-connector-package-registry codegen",
-    "dev": "jive-connector-package-registry dev"
+    "jive:cicd:get-config": "jive-connector cicd get-config",
+    "jive:cicd:build": "jive-connector cicd build",
+    "jive:cicd:audit": "jive-connector cicd audit && bun test",
+    "jive:cicd:deploy:plan": "jive-connector cicd deploy-plan",
+    "jive:cicd:upload-artifacts": "jive-connector cicd upload-artifacts",
+    "jive:cicd:deploy": "jive-connector cicd deploy",
+    "codegen": "jive-connector codegen",
+    "dev": "jive-connector dev"
   },
   "dependencies": {
     "effect": "^4.0.0",
     "fflate": "^0.8.3",
-    "jive-abstract-connector": "0.9.0",
-    "jive-abstract-connector-package-registry": "0.5.6",
+    "jive-abstract-connector": "0.10.0",
+    "jive-abstract-resource-provider-package-registry": "0.1.0",
     "jose": "6.2.18",
     "validate-npm-package-name": "8.0.0"
   },

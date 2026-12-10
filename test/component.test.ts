@@ -5,6 +5,8 @@ import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { npmBlob } from "../src/blob";
 import { npmIdentity } from "../src/client/index";
 import * as connection from "../src/component/connection";
+import * as deviceSignIn from "../src/component/deviceSignIn";
+import { EVERY_RESOURCE_TYPE, NPM_SESSION_MINUTES } from "../src/component/npm/credential";
 import * as organizations from "../src/component/organizations";
 import * as packages from "../src/component/packages";
 import * as passkeyReference from "../src/component/passkeyReference";
@@ -19,6 +21,7 @@ import schema from "../src/component/schema";
 const modules = {
   "/convex/_generated/api.js": async () => ({}),
   "/convex/connection.ts": async () => connection,
+  "/convex/deviceSignIn.ts": async () => deviceSignIn,
   "/convex/organizations.ts": async () => organizations,
   "/convex/packages.ts": async () => packages,
   "/convex/passkeyReference.ts": async () => passkeyReference,
@@ -33,7 +36,11 @@ test("declares npm's browser approval without credential inputs", () => {
 
 const ORGANIZATION_TOKEN = "organization-npm-token";
 const OTHER_ACCOUNT_TOKEN = "other-account-npm-token";
-const USERNAMES = new Map([[ORGANIZATION_TOKEN, "acme-bot"], [OTHER_ACCOUNT_TOKEN, "other-bot"]]);
+/** The session npm's browser login gives once its person approves. */
+const BROWSER_SESSION_TOKEN = "browser-login-session-token";
+const USERNAMES = new Map([[ORGANIZATION_TOKEN, "acme-bot"], [OTHER_ACCOUNT_TOKEN, "other-bot"], [BROWSER_SESSION_TOKEN, "acme-bot"]]);
+const ORGANIZATIONS = { provider: "package-registry", resourceType: "organization" };
+const PACKAGES = { provider: "package-registry", resourceType: "package" };
 const OTHER_ORGANIZATION = "another-organization";
 const ORGANIZATION = "acme-organization";
 const SECURITY_KEY_PAGE = "https://www.npmjs.com/auth/cli/1";
@@ -78,7 +85,11 @@ beforeAll(async () => {
       const bearer = (request.headers.get("authorization") ?? "").replace("Bearer ", "");
       const username = USERNAMES.get(bearer);
       if (pathname === "/-/whoami") return username === undefined ? new Response("no", { status: 401 }) : Response.json({ username });
-      const ended = pathname.match(/^\/-\/npm\/v1\/tokens\/token\/([^/]+)$/);
+      if (pathname === "/-/v1/login" && request.method === "POST") {
+        return Response.json({ loginUrl: "https://www.npmjs.com/login?next=/login/cli/1", doneUrl: `http://127.0.0.1:${server.port}/-/v1/done?sessionId=1` });
+      }
+      if (pathname === "/-/v1/done") return Response.json({ token: BROWSER_SESSION_TOKEN });
+      const ended = pathname.match(/^\/-\/npm\/v1\/tokens\/token\/([^/]+)$/) ?? pathname.match(/^\/-\/user\/token\/([^/]+)$/);
       if (ended !== null && request.method === "DELETE") {
         npm.endedTokens.push(decodeURIComponent(ended[1]!));
         return new Response(null, { status: 204 });
@@ -156,14 +167,19 @@ const callerOf = (repository: Repository, organization = ORGANIZATION) => ({ hol
 const everyPackage = (permission: string) => ({ resourceType: "package", instance: "*", permission });
 const publishersOf = (repository: Repository) => [{ repository: { owner: repository.owner, name: repository.name }, workflowFile: "pipeline.yml", environment: "latest" }];
 
-const connect = async (input: { readonly token?: string; readonly endable?: boolean; readonly passkeyId?: string } = {}): Promise<string> => {
-  const answer = await t.action(action("connection:connect"), {
-    organization: ORGANIZATION, reach: ["*"], blob: npmBlob({
-      token: input.token ?? ORGANIZATION_TOKEN,
-      endable: input.endable ?? false,
-      ...(input.passkeyId === undefined ? {} : { passkeyId: input.passkeyId }),
-    }),
+/** What the device sign-in hands `connection.connect`: a session from npm's browser login. */
+const sessionBlob = (input: { readonly token: string; readonly endable: boolean; readonly passkeyId?: string }): string => npmBlob({
+  ...input, sessionExpiresAt: Date.now() + NPM_SESSION_MINUTES * 60 * 1000,
+});
+
+const connectSession = (input: { readonly token: string; readonly endable?: boolean; readonly passkeyId?: string }) =>
+  t.action(action("connection:connect"), {
+    organization: ORGANIZATION, reach: ["*"], requested: [...EVERY_RESOURCE_TYPE],
+    blob: sessionBlob({ token: input.token, endable: input.endable ?? false, ...(input.passkeyId === undefined ? {} : { passkeyId: input.passkeyId }) }),
   });
+
+const connect = async (input: { readonly token?: string; readonly endable?: boolean; readonly passkeyId?: string } = {}): Promise<string> => {
+  const answer = await connectSession({ ...input, token: input.token ?? ORGANIZATION_TOKEN });
   expect(answer).toMatchObject({ status: "connected", account: { id: "acme-bot" } });
   return answer.connection;
 };
@@ -180,9 +196,7 @@ test("single-account installations let the npm account reconnect without changin
   process.env.REQUIRE_ACCOUNT_ACTIVATION = "true";
   try {
     const first = await connect();
-    const different = await t.action(action("connection:connect"), {
-      organization: ORGANIZATION, reach: ["*"], blob: npmBlob({ token: OTHER_ACCOUNT_TOKEN, endable: false }),
-    });
+    const different = await connectSession({ token: OTHER_ACCOUNT_TOKEN });
     expect(different).toMatchObject({ status: "refused" });
     expect(await connect()).toBe(first);
   } finally {
@@ -557,8 +571,66 @@ describe("the connection", () => {
   });
 
   test("refuses a token npm doesn't know", async () => {
-    const answer = await t.action(action("connection:connect"), { organization: ORGANIZATION, reach: ["*"], blob: npmBlob({ token: "unknown-npm-token", endable: false }) });
+    const answer = await connectSession({ token: "unknown-npm-token" });
     expect(answer).toMatchObject({ status: "refused" });
     expect(JSON.stringify(answer)).not.toContain("unknown-npm-token");
+  });
+});
+
+describe("resource types", () => {
+  test.each([
+    { name: "organizations", requested: [ORGANIZATIONS] },
+    { name: "packages", requested: [PACKAGES] },
+    { name: "both types", requested: [ORGANIZATIONS, PACKAGES] },
+  ])("a browser sign-in for $name asks npm for its session and warns that it acts as the whole account", async ({ requested }) => {
+    const answer = await t.query(query("connection:request"), { requested });
+    expect(answer).toMatchObject({ status: "ready", request: { scopes: [], parameters: {} } });
+    expect(answer.warning).toContain("acts as your npm account");
+  });
+
+  test("a browser sign-in serves exactly the types its person checked", async () => {
+    const owner = "acme-owner";
+    const started = await t.action(action("deviceSignIn:start"), { owner, organization: ORGANIZATION, requested: [PACKAGES] });
+    expect(started).toMatchObject({ status: "started", verificationUrlComplete: "https://www.npmjs.com/login?next=/login/cli/1" });
+    // npm's login asks to be polled no sooner than every five seconds: the test moves that moment to now.
+    await t.run(async (ctx) => {
+      const row = (await ctx.db.query("deviceSignIns").collect())[0]!;
+      if (row.state.status === "waiting") await ctx.db.patch(row._id, { state: { ...row.state, pollAt: 0 } });
+    });
+    const polled = await t.action(action("deviceSignIn:poll"), {
+      owner, requestId: started.requestId, organization: ORGANIZATION, uses: [{ organization: ORGANIZATION, reach: ["*"] }],
+    });
+    expect(polled).toMatchObject({ status: "connected", account: "acme-bot" });
+    const connections = await t.query(query("connection:forOrganization"), { organization: ORGANIZATION });
+    expect(connections.map(({ resources }: { resources: unknown }) => resources)).toEqual([[PACKAGES]]);
+  });
+
+  test("refuses a type npm's connector doesn't offer before npm is asked", async () => {
+    const started = await t.action(action("deviceSignIn:start"), {
+      owner: "acme-owner", organization: ORGANIZATION, requested: [{ provider: "package-registry", resourceType: "repository" }],
+    });
+    expect(started).toMatchObject({ status: "refused" });
+    expect(npm.requests).toEqual([]);
+  });
+
+  test("a token that isn't a browser session covers no type, so it is refused and left at npm", async () => {
+    const answer = await t.action(action("connection:connect"), {
+      organization: ORGANIZATION, reach: ["*"], requested: [PACKAGES], blob: npmBlob({ token: ORGANIZATION_TOKEN, endable: false }),
+    });
+    expect(answer).toMatchObject({ status: "refused" });
+    expect(JSON.stringify(answer)).toContain("doesn't cover");
+    expect(npm.endedTokens).toEqual([]);
+    expect(await t.query(query("connection:forOrganization"), { organization: ORGANIZATION })).toEqual([]);
+  });
+
+  test("a connection stored before types could be checked keeps serving both", async () => {
+    await t.run(async (ctx) => {
+      await ctx.db.insert("connections", {
+        organization: ORGANIZATION, system: "npm", account: { id: "acme-bot", name: "acme-bot" }, reach: ["*"],
+        sealed: "sealed-before-0.10.0", keyVersion: 1, expiresAt: null, refreshable: false, refreshLockedUntil: 0, connectedAt: 0,
+      });
+    });
+    const connections = await t.query(query("connection:forOrganization"), { organization: ORGANIZATION });
+    expect(connections.map(({ resources }: { resources: unknown }) => resources)).toEqual([[ORGANIZATIONS, PACKAGES]]);
   });
 });

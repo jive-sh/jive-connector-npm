@@ -1,5 +1,5 @@
 import { defineConnector } from "jive-abstract-connector";
-import { packageRegistry } from "jive-abstract-connector-package-registry";
+import { packageRegistry } from "jive-abstract-resource-provider-package-registry";
 import { env } from "./_generated/server";
 import { npmSystem, type NpmToken } from "./system";
 

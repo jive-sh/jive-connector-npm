@@ -1,6 +1,9 @@
 import { v } from "convex/values";
+import { packageRegistry } from "jive-abstract-resource-provider-package-registry";
+import type { Doc } from "./_generated/dataModel";
 import { internalMutation, internalQuery, mutation, query, type QueryCtx } from "./_generated/server";
 import { trustRequest, trustSetupArgs, trustTarget, type TrustTarget } from "./trustState";
+import { EVERY_RESOURCE_TYPE } from "./npm/credential";
 import { isPackageName } from "./npm/names";
 
 const requestId = v.id("trustRequests");
@@ -9,10 +12,19 @@ const connectionArgs = { organization: v.string(), connection: v.string() };
 const packageRow = (ctx: QueryCtx, name: string) =>
   ctx.db.query("packages").withIndex("by_package_name", (q) => q.eq("packageName", name)).unique();
 
+/**
+ * Trust setup runs outside the connector's own gate, so it checks what the gate would: the organization's own npm
+ * connection, serving packages. A connection stored before resources could be checked serves every type.
+ */
+function allowsPackageTrust(row: Doc<"connections">, organization: string) {
+  return row.organization === organization && row.system === "npm" && !row.shared &&
+    (row.resources !== undefined ? row.resources : EVERY_RESOURCE_TYPE).some(({ provider, resourceType }) => provider === packageRegistry.kind && resourceType === "package");
+}
+
 async function exactTargets(ctx: QueryCtx, args: { organization: string; connection: string; targets: TrustTarget[] }) {
   const id = ctx.db.normalizeId("connections", args.connection);
   const connection = id === null ? null : await ctx.db.get(id);
-  if (id === null || connection === null || connection.organization !== args.organization || connection.system !== "npm" || connection.shared) return [];
+  if (id === null || connection === null || !allowsPackageTrust(connection, args.organization)) return [];
   const results = await Promise.all(args.targets.map(async (target) => {
     if (!isPackageName(target.packageName) || !/^\d{1,20}$/.test(target.repositoryId) ||
       !/^[\w.-]+$/.test(target.repository.owner) || !/^[\w.-]+$/.test(target.repository.name) ||
@@ -48,7 +60,7 @@ export const ensureAuditedGrants = mutation({
   handler: async (ctx, args) => {
     const connection = ctx.db.normalizeId("connections", args.connection);
     const account = connection === null ? null : await ctx.db.get(connection);
-    if (connection === null || account?.organization !== args.organization || account.system !== "npm" || account.shared ||
+    if (connection === null || account === null || !allowsPackageTrust(account, args.organization) ||
       args.targets.length > 80 || new Set(args.targets.map(({ packageName }) => packageName)).size !== args.targets.length) {
       throw new Error("The audited npm package grants are unavailable.");
     }
@@ -109,7 +121,7 @@ export const connectedAccount = internalQuery({
   handler: async (ctx, args) => {
     const id = ctx.db.normalizeId("connections", args.connection);
     const row = id === null ? null : await ctx.db.get(id);
-    if (row?.organization !== args.organization || row.system !== "npm" || row.shared) return null;
+    if (row === null || !allowsPackageTrust(row, args.organization)) return null;
     return { name: row.account.name };
   },
 });

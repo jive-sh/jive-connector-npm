@@ -2,12 +2,13 @@ import { submitOrgPasskey } from "./npm/orgPasskey";
 import { endWebSession, pollWebApproval, webApproval } from "./npm/webLogin";
 import { Effect, Option, pipe } from "effect";
 import type { ConnectorSystem, SystemCall, SystemFailure } from "jive-abstract-connector";
-import type { packageRegistry } from "jive-abstract-connector-package-registry";
+import type { packageRegistry } from "jive-abstract-resource-provider-package-registry";
 import { npmBlob, parseNpmBlob } from "../blob";
 import { npmIdentity } from "../identity";
 import { PIPELINE_WORKFLOW_FILE } from "../oidc";
 import { internal } from "./_generated/api";
 import { env } from "./_generated/server";
+import { credentialFor, EVERY_RESOURCE_TYPE } from "./npm/credential";
 import { GITHUB_ACTIONS_JWKS_URL, githubKeySet, verifyIdToken } from "./npm/githubIdToken";
 import { npmRegistryLayer } from "./npm/impl";
 import { NpmRegistry, RegistryRequestFailed, type SecondFactorRequired, type WriteAnswer } from "./npm/interface";
@@ -382,15 +383,26 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
 
   secretsOf: ({ token }) => [token],
 
-  /** The account's token is the credential; npm says whose it is. The blob is `npmBlob`'s JSON. */
+  /**
+   * The account's token is the credential; npm says whose it is. The blob is `npmBlob`'s JSON. A session from npm's
+   * browser login covers every resource type; npm says nothing of what any other token may do, so it covers none.
+   */
   exchange: ({ blob }) =>
     pipe(onNpm(Effect.gen(function* () {
       const npm = yield* NpmRegistry;
       const account = parseNpmBlob(blob);
       if (account.token.trim() === "") return yield* Effect.fail({ message: "the npm token is empty" });
       const username = yield* npm.username({ token: account.token });
-      return { credential: { blob: npmBlob(account), expiresAt: account.sessionExpiresAt ?? null, refreshable: false }, account: { id: username, name: username } };
+      return {
+        credential: { blob: npmBlob(account), expiresAt: account.sessionExpiresAt ?? null, refreshable: false },
+        account: { id: username, name: username },
+        covers: account.sessionExpiresAt === undefined ? [] : EVERY_RESOURCE_TYPE,
+      };
     })), Effect.mapError(() => ({ ...failure("npm could not verify the account"), code: "npmAccount" }))),
+
+  credentialFor,
+
+  legacyResources: EVERY_RESOURCE_TYPE,
 
   /** Ends only a token Jive made for this connection: a token the organization's pipelines also use must outlive it. */
   end: ({ token }) => {

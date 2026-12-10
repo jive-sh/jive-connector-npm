@@ -1,10 +1,12 @@
 import { v } from "convex/values";
-import { npmBlob } from "jive-connector-package-registry-npm";
+import { npmBlob } from "jive-connector-npm";
 import { components } from "./_generated/api";
 import { env, internalAction, internalQuery } from "./_generated/server";
 
 const organization = "npm-connector-example";
 const npm = components.packageRegistryNpm;
+/** How long the fixture's session lasts: longer than the audit's calls. */
+const FIXTURE_SESSION_MS = 60 * 60 * 1000;
 
 /** The audit fixture exercises the component against a registry owned by the test process. */
 export const ensureInstance = internalAction({
@@ -22,8 +24,10 @@ export const ensureInstance = internalAction({
     if (url?.protocol !== "http:" || url.hostname !== "127.0.0.1") {
       throw new Error("the npm audit fixture requires a loopback registry");
     }
+    // A fixture can't approve npm's browser login, so it stores its token the way the device sign-in stores that login's session.
     const signedIn = await ctx.runAction(npm.connection.connect, {
-      organization, reach: ["*"], blob: npmBlob({ token: account.token, endable: false }),
+      organization, reach: ["*"], requested: [{ provider: "package-registry", resourceType: "package" }],
+      blob: npmBlob({ token: account.token, endable: false, sessionExpiresAt: Date.now() + FIXTURE_SESSION_MS }),
     });
     if (signedIn.status !== "connected") return signedIn;
     const { connection } = signedIn;

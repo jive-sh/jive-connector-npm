@@ -44,7 +44,12 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       connect: FunctionReference<
         "action",
         "internal",
-        { blob: string; organization: string; reach: Array<string> },
+        {
+          blob: string;
+          organization: string;
+          reach: Array<string>;
+          requested: Array<{ provider: string; resourceType: string }>;
+        },
         | {
             account: { id: string; name: string };
             connection: string;
@@ -67,6 +72,24 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      exportSealed: FunctionReference<
+        "query",
+        "internal",
+        { connection: string; organization: string },
+        {
+          account: { id: string; name: string };
+          expiresAt: number | null;
+          keyVersion: number;
+          organization: string;
+          reach: Array<string>;
+          refreshable: boolean;
+          resources: Array<{ provider: string; resourceType: string }>;
+          sealed: string;
+          system: string;
+          uses?: Array<{ organization: string; reach: Array<string> }>;
+        } | null,
+        Name
+      >;
       forOrganization: FunctionReference<
         "query",
         "internal",
@@ -75,7 +98,32 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           account: { id: string; name: string };
           connection: string;
           expiresAt: number | null;
+          resources: Array<{ provider: string; resourceType: string }>;
         }>,
+        Name
+      >;
+      importSealed: FunctionReference<
+        "action",
+        "internal",
+        {
+          account: { id: string; name: string };
+          expiresAt: number | null;
+          fromSystem: string;
+          keyVersion: number;
+          organization: string;
+          reach: Array<string>;
+          refreshable: boolean;
+          resources: Array<{ provider: string; resourceType: string }>;
+          sealed: string;
+          uses?: Array<{ organization: string; reach: Array<string> }>;
+        },
+        | {
+            account: { id: string; name: string };
+            connection: string;
+            previousNotEnded?: string;
+            status: "connected";
+          }
+        | { reason: string; status: "refused" },
         Name
       >;
       issue: FunctionReference<
@@ -106,12 +154,43 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      offers: FunctionReference<
+        "query",
+        "internal",
+        {},
+        Array<{
+          description: string;
+          label: string;
+          permissions: Array<string>;
+          provider: string;
+          resourceType: string;
+        }>,
+        Name
+      >;
       ofOrganization: FunctionReference<
         "query",
         "internal",
         { organization: string },
         | { connection: string; status: "connected" }
         | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      request: FunctionReference<
+        "query",
+        "internal",
+        {
+          replacing?: { connection: string; organization: string };
+          requested: Array<{ provider: string; resourceType: string }>;
+        },
+        | {
+            request: {
+              parameters: Record<string, string>;
+              scopes: Array<string>;
+            };
+            status: "ready";
+            warning: string;
+          }
         | { reason: string; status: "refused" },
         Name
       >;
@@ -179,6 +258,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           inputs?: Record<string, string>;
           organization: string;
           owner: string;
+          requested: Array<{ provider: string; resourceType: string }>;
         },
         | {
             expiresAt: number;

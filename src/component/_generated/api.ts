@@ -12,6 +12,7 @@ import type * as claims from "../claims.js";
 import type * as connection from "../connection.js";
 import type * as connector from "../connector.js";
 import type * as deviceSignIn from "../deviceSignIn.js";
+import type * as npm_credential from "../npm/credential.js";
 import type * as npm_githubIdToken from "../npm/githubIdToken.js";
 import type * as npm_impl from "../npm/impl.js";
 import type * as npm_interface from "../npm/interface.js";
@@ -43,6 +44,7 @@ const fullApi: ApiFromModules<{
   connection: typeof connection;
   connector: typeof connector;
   deviceSignIn: typeof deviceSignIn;
+  "npm/credential": typeof npm_credential;
   "npm/githubIdToken": typeof npm_githubIdToken;
   "npm/impl": typeof npm_impl;
   "npm/interface": typeof npm_interface;

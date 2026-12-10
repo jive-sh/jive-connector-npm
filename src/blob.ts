@@ -6,6 +6,7 @@ export interface NpmBlob {
   readonly token: string;
   /** False for a token the organization's other pipelines also use: ending it would break them. */
   readonly endable: boolean;
+  /** When the session ends, for a token from npm's browser login: such a token is a session of the whole account. */
   readonly sessionExpiresAt?: number;
   /** The organization's keychain reference for www.npmjs.com. Never a private key. */
   readonly passkeyId?: string;
