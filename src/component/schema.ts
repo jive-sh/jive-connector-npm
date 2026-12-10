@@ -59,7 +59,7 @@ export default defineSchema({
     reason: v.string(),
     rpId: v.string(),
     passkeyId: v.optional(v.string()),
-    /** Which write the next call retries with the one-time result: changing access, or provisioning the package. */
-    write: v.union(v.literal("access"), v.literal("provision")),
+    /** Which write the next call retries with the one-time result: changing access, provisioning the package, or removing it. */
+    write: v.union(v.literal("access"), v.literal("provision"), v.literal("remove")),
   }).index("by_package_name", ["packageName"]),
 });

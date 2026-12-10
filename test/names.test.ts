@@ -26,7 +26,7 @@ const claims = { provider: "github" as const, repository: { owner: "acme", name:
 
 /** Every call of the client that puts a package's name in a URL. */
 const calls: ReadonlyArray<{ readonly name: string; readonly call: (npm: INpmRegistry, packageName: string) => Generator<any, any, any> }> = [
-  { name: "packageExists", call: (npm, packageName) => npm.packageExists(packageName) },
+  { name: "unpublish", call: (npm, packageName) => npm.unpublish({ packageName, account }) },
   { name: "maintainers", call: (npm, packageName) => npm.maintainers(packageName) },
   { name: "publishPlaceholder", call: (npm, packageName) => npm.publishPlaceholder({ packageName, account, access: "public", version: "0.0.0", description: "" }) },
   { name: "listTrustedPublishers", call: (npm, packageName) => npm.listTrustedPublishers({ packageName, account }) },

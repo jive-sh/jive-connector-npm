@@ -32,9 +32,9 @@ A person selects the resource types to enable before signing in. npm's [browser 
 | Provider | Resource type | What the session does at npm |
 | --- | --- | --- |
 | `package-registry` | `organization` | Checks that the account can read an organization's members. npm creates and deletes organizations only on its own pages. |
-| `package-registry` | `package` | Publishes a new package's `0.0.0` placeholder, registers and removes trusted publishers, changes access, and reads packages. |
+| `package-registry` | `package` | Publishes a new package's `0.0.0` placeholder, registers and removes trusted publishers, changes access, reads packages, and unpublishes packages. |
 
-Use `connection.request({ requested })` to see what a sign-in asks npm for and the warning to show. Each entry in `requested` names a `provider` and `resourceType`. The request is the same for every selection, `{ scopes: [], parameters: {} }`. The warning reads: "This two-hour session acts as your npm account, with its permissions on packages and organizations, including any rights to publish packages or change who can publish them. npm may ask for your security key before a change." Depending on the account's two-factor setting, npm may ask for its [security key](https://docs.npmjs.com/about-two-factor-authentication/) before writes such as publishing or changing access.
+Use `connection.request({ requested })` to see what a sign-in asks npm for and the warning to show. Each entry in `requested` names a `provider` and `resourceType`. The request is the same for every selection, `{ scopes: [], parameters: {} }`. The warning reads: "This two-hour session acts as your npm account, with its permissions on packages and organizations, including any rights to publish packages, change who can publish them or unpublish them. npm may ask for your security key before a change." Depending on the account's two-factor setting, npm may ask for its [security key](https://docs.npmjs.com/about-two-factor-authentication/) before writes such as publishing or changing access.
 
 **A token from anywhere else covers no type.** npm says nothing about what such a token may do. A [granular access token](https://docs.npmjs.com/about-access-tokens) can be limited to some packages, scopes or organizations, or to reading. So `connection.connect` refuses one whatever it requests, and leaves it at npm unless its blob says Jive may end it. The device sign-in marks npm's session by setting `sessionExpiresAt` in the blob, and that field is what makes a token a session here.
 
@@ -70,7 +70,7 @@ The component checks that the connected account maintains an existing package, t
 
 The component keeps a publisher that has published or one it registered within the past 47 hours. It replaces an older unvalidated publisher because npm expires configurations after two days without a first publish. The app derives the publisher repository, workflow, and environment from verified context. Scope listings require an account holder with a grant. The app must restrict that call to organization administrators.
 
-A guarded write asks the installing deployment to sign with the organization's passkey. The connector fetches npm's security-key page, posts the WebAuthn assertion npm's own page posts, and resubmits the write with the one-time result. It does not hold the key. The deployment signs at `POST /org-passkey/npm`: the body is `{ organizationId, keyVersion, sealed }`, sealed under that deployment's `CONNECTION_KEY` with binding `npm-org-passkey:<organizationId>`. The plaintext is `{ organizationId, rpId, challenge, exp }`, and the response is `{ credentialId, signature }` where `signature` is raw ECDSA `r‖s`. When the page is a challenge, or the deployment has no passkey, the write returns `passkeyApproval` with the page and the keychain reference, when the connection has one. `trustSetup` does the same for a batch of trusted publishers and, while it is still waiting on that page, includes `rpId`. The token for the connected account stays sealed in the component between calls. `packages.get`, `list`, `update`, and `remove` use the same grant gate. npm requires a person to unpublish a package or create or remove an organization.
+A guarded write asks the installing deployment to sign with the organization's passkey. The connector fetches npm's security-key page, posts the WebAuthn assertion npm's own page posts, and resubmits the write with the one-time result. It does not hold the key. The deployment signs at `POST /org-passkey/npm`: the body is `{ organizationId, keyVersion, sealed }`, sealed under that deployment's `CONNECTION_KEY` with binding `npm-org-passkey:<organizationId>`. The plaintext is `{ organizationId, rpId, challenge, exp }`, and the response is `{ credentialId, signature }` where `signature` is raw ECDSA `r‖s`. When the page is a challenge, or the deployment has no passkey, the write returns `passkeyApproval` with the page and the keychain reference, when the connection has one. `trustSetup` does the same for a batch of trusted publishers and, while it is still waiting on that page, includes `rpId`. A removal returns `personNeeded` with the page instead, as [Remove a package](#remove-a-package) describes. The token for the connected account stays sealed in the component between calls. `packages.get`, `list`, `update`, and `remove` use the same grant gate. npm requires a person to create or remove an organization.
 
 ## Publish from a job
 
@@ -81,6 +81,35 @@ For each publish invocation, the server calls `connection.issue` with the verifi
 A missing or invalid identity returns `refused`. A verified job whose package has no accepting publisher returns `unavailable`. Either result stops that publish. The component uses the connected account to provision a new package and to register or renew publishers. [npm trusted publishing documentation](https://docs.npmjs.com/trusted-publishers/)
 
 An installing organization can use `trustSetup` with `firstRelease: true` for one package with an exact repository publish grant. This starts a separate owner approval session. After npm signs in the owner, the component checks that the package is missing, reserves its name for that repository, and uses the sealed web session to publish `0.0.0`. On a retry it resumes a package already published under that reservation. The usual publisher registration and readback follow. The owner-facing wrapper must pin the target and pass the same `firstRelease` flag to start, poll, and cancel.
+
+## Remove a package
+
+`packages.remove` unpublishes every version of a package from npm. The caller needs the `package` grant with `administer` permission. A repository may remove only a package that is bound to it or to no repository.
+
+```ts
+const answer = await ctx.runAction(components.packageRegistryNpm.packages.remove, {
+  connection,
+  caller: { organization, holder: `repository:${repositoryId}` },
+  id: "@example/site",
+});
+```
+
+The connector makes the two requests that `npm unpublish <name> --force` makes. It reads the package's document from npm's primary copy with `GET /<name>?write=true`, to learn its current revision. Then it deletes that revision with `DELETE /<name>/-rev/<revision>`, which removes every version at once. A removal holds the package's provisioning claim while it runs, so it never runs beside a provisioning or another removal of the same package.
+
+| Answer | What it means |
+| --- | --- |
+| `removed` | npm unpublished the package. The component forgets the package's repository binding, so `resource.packagesOfCodeRepositories` no longer lists it. |
+| `missing` | npm has no such package, or it was unpublished before. The connector deletes nothing and forgets any binding the component still holds. |
+| `personNeeded` | npm asks for its security key. A person approves npm's page at `url`, and then the caller calls `remove` again. |
+| `refused` | The caller has no grant, the package is bound to another repository, another call is changing the package, or npm's unpublish policy keeps the package. The reason says which. |
+
+**npm's second factor.** npm may answer the delete with its security-key page. The connector then asks the installing deployment to sign that page with the organization's passkey, as it does for other guarded writes. If npm accepts the passkey, the connector deletes again with npm's one-time result in the `npm-otp` header. If the deployment can't sign, the removal answers `personNeeded` with npm's page. In `jive-abstract-connector` 0.10.0 a removal has no `passkeyApproval` answer, so a person approves the page instead. The connector remembers the page. While npm's page still waits, the next `remove` answers `personNeeded` again and deletes nothing. Once the page is approved, the next `remove` reads the revision again and deletes it with the one-time result.
+
+**npm's unpublish policy.** npm removes a package published more than 72 hours ago only when all of these hold: no other package in the public registry depends on it, it had fewer than 300 downloads over the last week, and it has a single owner ([npm Unpublish Policy](https://docs.npmjs.com/policies/unpublish#packages-published-more-than-72-hours-ago)). A package published in the last 72 hours needs only the first. When npm refuses, `remove` answers `refused` and names each condition npm says failed, in npm's own words, such as "it has dependent packages in the registry". Nothing changes at npm or in the component. The connector never asks npm again on its own. Call `remove` again once the condition no longer holds, for example after the dependent package is removed.
+
+**It can't be undone.** After npm unpublishes a package, no version of it can be published again under the same `name@version`. npm also accepts no new version of the package for 24 hours ([npm Unpublish Policy](https://docs.npmjs.com/policies/unpublish#considerations)).
+
+Before 0.2.0, `remove` deleted nothing. It answered `personNeeded` with the package's page on npm.
 
 ## Moving from jive-connector-package-registry-npm
 
@@ -108,4 +137,4 @@ A server that connects npm with a token it was given keeps `jive-connector-packa
 
 ## Verify locally
 
-The component tests use in-memory Convex and a loopback registry and signing key set. They cover the device sign-in, which resource types a token covers, permission checks, repository binding, retained rows, provisioning claims, and exchange results. The `jive-connector cicd audit` hook installs the packed component into the example app and pushes it to a local Convex backend. `test/registry.test.ts` then calls the component through that app inside Convex's runtime.
+The component tests use in-memory Convex and a loopback registry and signing key set. They cover the device sign-in, which resource types a token covers, permission checks, repository binding, retained rows, provisioning claims, exchange results, and package removal. The removal tests answer with npm's recorded refusals of an unpublish, and with documents shaped like npm's recorded answers for a live package and an unpublished one. The `jive-connector cicd audit` hook installs the packed component into the example app and pushes it to a local Convex backend. `test/registry.test.ts` then calls the component through that app inside Convex's runtime.

@@ -40,13 +40,28 @@ export interface SecondFactorRequired {
 export type WriteAnswer<A> = { readonly status: "done"; readonly value: A } | SecondFactorRequired;
 
 /**
+ * What npm did when asked to unpublish a whole package. `missing`: npm has no such package, or it was unpublished
+ * before. `refusedByPolicy`: npm keeps the package because it fails its unpublish policy
+ * (https://docs.npmjs.com/policies/unpublish); `criteria` are the conditions npm names as failed, in its own words
+ * ("has dependent packages in the registry"), and none when it names none.
+ */
+export type Unpublished =
+  | { readonly status: "unpublished" }
+  | { readonly status: "missing" }
+  | { readonly status: "refusedByPolicy"; readonly criteria: ReadonlyArray<string> };
+
+/**
  * One npm registry, reached over its HTTP API. It holds no credential: each call that acts as an account brings
  * it. A write npm guards with its security key answers `secondFactorRequired` with npm's own page. A password is
  * not accepted.
  */
 export interface INpmRegistry {
-  /** Whether the registry has any version of the package (404 is no; anything but 200 or 404 fails). */
-  packageExists(packageName: string): Effect.fn.Return<boolean, RegistryRequestFailed>;
+  /**
+   * Unpublishes every version of the package, as `npm unpublish <name> --force` does: it reads the package's document as
+   * npm's primary holds it, for its revision, then deletes that revision. npm then blocks the name for 24 hours and never
+   * accepts any of its versions again. A package npm already marks unpublished is `missing`, and nothing is deleted.
+   */
+  unpublish(input: WriteAsAccount): Effect.fn.Return<WriteAnswer<Unpublished>, RegistryRequestFailed>;
   /** The package's maintainers' npm usernames, or none when the package does not exist. */
   maintainers(packageName: string): Effect.fn.Return<Option.Option<ReadonlyArray<string>>, RegistryRequestFailed>;
   /** The npm username `account`'s token belongs to. */

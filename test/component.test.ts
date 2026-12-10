@@ -44,20 +44,51 @@ const PACKAGES = { provider: "package-registry", resourceType: "package" };
 const OTHER_ORGANIZATION = "another-organization";
 const ORGANIZATION = "acme-organization";
 const SECURITY_KEY_PAGE = "https://www.npmjs.com/auth/cli/1";
+/** npm's page for unpublishing, whose done address is on this registry, so the connector remembers it between calls. */
+const UNPUBLISH_PAGE = "https://www.npmjs.com/auth/cli/unpublish-1";
+const UNPUBLISH_APPROVAL = "unpublish-1";
+const ONE_TIME_RESULT = "npm-one-time-result-7f3a";
+/** A revision in npm's form: registry.npmjs.org's for jive-connector-npm, read 2026-12-10. */
+const REVISION = "2-860ea9e19010f6241591a9074565e38b";
+
+/**
+ * npm's refusals of an unpublish its policy doesn't allow: the `error` of its E405 answer, which npm's CLI prints after
+ * the request line. The dependents refusal is from npm/cli issue 1686 (2020). The downloads refusal is from npm/feedback
+ * discussion 785 (2023), and names dependents too. The owners criterion is the one doubleloop-io/oxlint-plugin-effect
+ * issue 9 quotes (2026), between the 2023 refusal's other lines. Each was recorded unpublishing one version; that npm
+ * refuses a whole package's DELETE in the same words is assumed, not recorded.
+ */
+const refusalNaming = (criteria: string, deprecate: string) => [
+  "You can no longer unpublish this package.", criteria, "",
+  "Please deprecate it instead:", `npm deprecate -f '${deprecate}' "this package has been deprecated"`,
+  "To learn more about our unpublish policies, see https://www.npmjs.com/policies/unpublish",
+].join("\n");
+const DEPENDENTS_REFUSAL = refusalNaming("Failed criteria: \nhas dependent packages in the registry", "my-lib@1.4.0");
+const DOWNLOADS_REFUSAL = refusalNaming("Failed criteria:\nhas dependent packages in the registry, has too many downloads", "ccxt@1.40.26");
+const OWNERS_REFUSAL = refusalNaming("Failed criteria:\nhas more than 1 maintainer", "@doubleloop-io/oxlint-plugin-effect@0.1.0-rc.0");
 
 interface FakePackage {
   readonly maintainers: ReadonlyArray<string>;
   readonly trust: Array<{ readonly id: string; readonly type: string; readonly claims: { readonly repository: string; readonly workflow_ref: { readonly file: string }; readonly environment?: string } }>;
+  readonly versions?: ReadonlyArray<string>;
+  /** When the package was unpublished: npm then keeps only a stub of its document. */
+  readonly unpublishedAt?: string;
 }
 
 const npm = {
   packages: new Map<string, FakePackage>(),
   requests: [] as Array<string>,
+  /** Each request that carried a one-time result, with the result it carried. */
+  oneTimePasswords: [] as Array<string>,
   endedTokens: [] as Array<string>,
   /** npm answers every write with its security-key page. */
   guarded: false,
   /** Runs while npm handles the registration of a publisher. */
   onAddPublisher: async () => {},
+  /** Whether unpublishing asks for npm's security key, and the one-time result npm gives once its page is approved. */
+  unpublishSecondFactor: { kind: "none" } as { readonly kind: "none" } | { readonly kind: "waiting" } | { readonly kind: "approved"; readonly otp: string },
+  /** npm's refusal of unpublishing each package, by name; a package with none is unpublished. */
+  unpublishRefusals: new Map<string, string>(),
 };
 
 let server: ReturnType<typeof Bun.serve>;
@@ -69,6 +100,29 @@ let t: TestConvex<typeof schema>;
 const packageIn = (segment: string) => decodeURIComponent(segment);
 const guarded = () => Response.json({ authUrl: SECURITY_KEY_PAGE, doneUrl: "https://registry.npmjs.org/-/v1/done?authId=1" }, { status: 401 });
 
+/** The package's document, as npm answers a full read and a read of its primary (`?write=true`) alike. */
+const documentOf = (name: string, found: FakePackage) => found.unpublishedAt !== undefined
+  // npm's stub of a package unpublished before (tinyphp-bootstrap, read 2026-12-10): no versions and no maintainers.
+  ? { _id: name, name, _rev: REVISION, time: { created: "2026-11-01T00:00:00.000Z", modified: found.unpublishedAt, unpublished: { time: found.unpublishedAt, versions: found.versions ?? [] } } }
+  : { _id: name, _rev: REVISION, name, maintainers: found.maintainers.map((one) => ({ name: one })),
+    versions: Object.fromEntries((found.versions ?? []).map((version) => [version, { name, version }])) };
+
+/** npm's answer to libnpmpublish's DELETE of a package's revision. npm's CLI ignores the body of a success, so none is sent. */
+function unpublish(input: { readonly name: string; readonly revision: string; readonly username: string | undefined; readonly oneTimePassword: string | null }): Response {
+  const found = npm.packages.get(input.name);
+  if (found === undefined || found.unpublishedAt !== undefined) return new Response("no", { status: 404 });
+  if (input.username === undefined) return new Response("no", { status: 401 });
+  const secondFactor = npm.unpublishSecondFactor;
+  if (secondFactor.kind !== "none" && !(secondFactor.kind === "approved" && input.oneTimePassword === secondFactor.otp)) {
+    return Response.json({ authUrl: UNPUBLISH_PAGE, doneUrl: `http://127.0.0.1:${server.port}/-/v1/done?authId=${UNPUBLISH_APPROVAL}` }, { status: 401 });
+  }
+  if (input.revision !== REVISION) return new Response("no", { status: 409 });
+  const refusal = npm.unpublishRefusals.get(input.name);
+  if (refusal !== undefined) return Response.json({ error: refusal }, { status: 405 });
+  npm.packages.set(input.name, { ...found, unpublishedAt: new Date().toISOString() });
+  return new Response(null, { status: 200 });
+}
+
 beforeAll(async () => {
   const github = await generateKeyPair("RS256", { extractable: true });
   const forger = await generateKeyPair("RS256", { extractable: true });
@@ -79,14 +133,21 @@ beforeAll(async () => {
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
-      const { pathname } = new URL(request.url);
+      const { pathname, search, searchParams } = new URL(request.url);
       if (pathname === "/github-keys") return Response.json({ keys: [jwk] });
-      npm.requests.push(`${request.method} ${pathname}`);
+      npm.requests.push(`${request.method} ${pathname}${search}`);
+      const oneTimePassword = request.headers.get("npm-otp");
+      if (oneTimePassword !== null) npm.oneTimePasswords.push(`${request.method} ${pathname}${search} ${oneTimePassword}`);
       const bearer = (request.headers.get("authorization") ?? "").replace("Bearer ", "");
       const username = USERNAMES.get(bearer);
       if (pathname === "/-/whoami") return username === undefined ? new Response("no", { status: 401 }) : Response.json({ username });
       if (pathname === "/-/v1/login" && request.method === "POST") {
         return Response.json({ loginUrl: "https://www.npmjs.com/login?next=/login/cli/1", doneUrl: `http://127.0.0.1:${server.port}/-/v1/done?sessionId=1` });
+      }
+      if (pathname === "/-/v1/done" && searchParams.get("authId") === UNPUBLISH_APPROVAL) {
+        // As npm-profile's webAuthCheckLogin reads it: 202 while the page waits, then 200 with the one-time result.
+        const secondFactor = npm.unpublishSecondFactor;
+        return secondFactor.kind === "approved" ? Response.json({ token: secondFactor.otp }) : new Response(null, { status: 202 });
       }
       if (pathname === "/-/v1/done") return Response.json({ token: BROWSER_SESSION_TOKEN });
       const ended = pathname.match(/^\/-\/npm\/v1\/tokens\/token\/([^/]+)$/) ?? pathname.match(/^\/-\/user\/token\/([^/]+)$/);
@@ -117,6 +178,10 @@ beforeAll(async () => {
       }
       const visibility = pathname.match(/^\/-\/package\/([^/]+)\/visibility$/);
       if (visibility !== null) return Response.json({ [packageIn(visibility[1]!)]: "public" });
+      const revision = pathname.match(/^\/([^/]+)\/-rev\/([^/]+)$/);
+      if (revision !== null && request.method === "DELETE") {
+        return unpublish({ name: packageIn(revision[1]!), revision: decodeURIComponent(revision[2]!), username, oneTimePassword });
+      }
       const name = packageIn(pathname.slice(1));
       if (request.method === "PUT") {
         if (bearer.startsWith("publishes-only:")) {
@@ -125,11 +190,11 @@ beforeAll(async () => {
             : new Response("token does not allow this package", { status: 403 });
         }
         if (npm.guarded) return guarded();
-        npm.packages.set(name, { maintainers: [username!], trust: [] });
+        npm.packages.set(name, { maintainers: [username!], trust: [], versions: ["0.0.0"] });
         return Response.json({ ok: true });
       }
       const found = npm.packages.get(name);
-      return found === undefined ? new Response("no", { status: 404 }) : Response.json({ name, maintainers: found.maintainers.map((one) => ({ name: one })), versions: {} });
+      return found === undefined ? new Response("no", { status: 404 }) : Response.json(documentOf(name, found));
     },
   });
   process.env["CONNECTION_KEY"] = `1:${btoa(String.fromCharCode(...new Uint8Array(32).fill(7)))}`;
@@ -145,9 +210,12 @@ afterAll(async () => {
 beforeEach(() => {
   npm.packages.clear();
   npm.requests.length = 0;
+  npm.oneTimePasswords.length = 0;
   npm.endedTokens.length = 0;
   npm.guarded = false;
   npm.onAddPublisher = async () => {};
+  npm.unpublishSecondFactor = { kind: "none" };
+  npm.unpublishRefusals.clear();
   t = convexTest(schema, modules);
 });
 
@@ -419,6 +487,102 @@ describe("a package bound to one repository", () => {
     const listed = await list("account:admin");
     expect(listed).toMatchObject({ status: "listed" });
     expect(listed.resources.map(({ name }: { name: string }) => name).sort()).toEqual(["@acme/docs", "@acme/site"]);
+  });
+});
+
+describe("packages.remove", () => {
+  let id: string;
+  beforeEach(async () => {
+    id = await connectForBoth();
+    expect(await create({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({ status: "ready" });
+    npm.requests.length = 0;
+  });
+
+  const remove = (repository: Repository) => t.action(action("packages:remove"), { connection: id, caller: callerOf(repository), id: "@acme/site" });
+  const unpublished = () => npm.packages.get("@acme/site")?.unpublishedAt !== undefined;
+  const claims = () => t.run(async (ctx) => await ctx.db.query("provisioningClaims").collect());
+  const READ = "GET /@acme%2fsite?write=true";
+  const DELETE = `DELETE /@acme%2fsite/-rev/${REVISION}`;
+
+  test("deletes the revision npm's primary holds, which unpublishes every version, and forgets the package", async () => {
+    expect(await remove(SITE)).toEqual({ status: "removed" });
+    expect(npm.requests).toEqual([READ, DELETE]);
+    expect(npm.oneTimePasswords).toEqual([]);
+    expect(unpublished()).toBe(true);
+    expect(await rows()).toEqual([]);
+    expect(await t.query(query("resource:packagesOfCodeRepositories"), { codeRepositoryIds: [SITE.id] })).toEqual([]);
+    expect(await claims()).toEqual([]);
+  });
+
+  test("answers missing for a package npm marks unpublished, deleting nothing, and forgets its binding", async () => {
+    npm.packages.set("@acme/site", { ...npm.packages.get("@acme/site")!, unpublishedAt: "2026-11-05T14:02:58.233Z" });
+    expect(await remove(SITE)).toEqual({ status: "missing" });
+    expect(npm.requests).toEqual([READ]);
+    expect(await rows()).toEqual([]);
+  });
+
+  test("gives a person npm's security-key page, then sends npm's one-time result once the page is approved", async () => {
+    npm.unpublishSecondFactor = { kind: "waiting" };
+    const page = {
+      status: "personNeeded",
+      reason: "npm asks for its security key to unpublish @acme/site; approve it on npm's page, then remove the package again",
+      url: UNPUBLISH_PAGE,
+    };
+    expect(await remove(SITE)).toEqual(page);
+    expect(npm.requests).toEqual([READ, DELETE]);
+    // While the page waits, a removal only asks npm whether it was approved.
+    npm.requests.length = 0;
+    expect(await remove(SITE)).toEqual(page);
+    expect(npm.requests).toEqual([`GET /-/v1/done?authId=${UNPUBLISH_APPROVAL}`]);
+    expect(unpublished()).toBe(false);
+    npm.unpublishSecondFactor = { kind: "approved", otp: ONE_TIME_RESULT };
+    npm.requests.length = 0;
+    expect(await remove(SITE)).toEqual({ status: "removed" });
+    expect(npm.requests).toEqual([`GET /-/v1/done?authId=${UNPUBLISH_APPROVAL}`, READ, DELETE]);
+    // As npm's CLI retries: both requests carry the one-time result, and no request before the approval did.
+    expect(npm.oneTimePasswords).toEqual([`${READ} ${ONE_TIME_RESULT}`, `${DELETE} ${ONE_TIME_RESULT}`]);
+    expect(unpublished()).toBe(true);
+    expect(await t.run(async (ctx) => await ctx.db.query("passkeyApprovals").collect())).toEqual([]);
+  });
+
+  test.each([
+    { name: "dependents", refusal: DEPENDENTS_REFUSAL, reason: "it has dependent packages in the registry" },
+    { name: "downloads", refusal: DOWNLOADS_REFUSAL, reason: "it has dependent packages in the registry, has too many downloads" },
+    { name: "owners", refusal: OWNERS_REFUSAL, reason: "it has more than 1 maintainer" },
+  ])("returns npm's $name refusal naming npm's reason, without asking npm again, and keeps the package", async ({ refusal, reason }) => {
+    npm.unpublishRefusals.set("@acme/site", refusal);
+    expect(await remove(SITE)).toEqual({
+      status: "refused",
+      reason: `npm keeps @acme/site under its unpublish policy (https://docs.npmjs.com/policies/unpublish): ${reason}. Nothing changed; remove it again once that no longer holds`,
+    });
+    expect(npm.requests).toEqual([READ, DELETE]);
+    expect(unpublished()).toBe(false);
+    expect(await rows()).toMatchObject([{ packageName: "@acme/site", codeRepositoryId: "site" }]);
+    expect(await claims()).toEqual([]);
+    // The caller may try again: once npm's condition no longer holds, the same removal goes through.
+    npm.unpublishRefusals.delete("@acme/site");
+    expect(await remove(SITE)).toEqual({ status: "removed" });
+  });
+
+  test("refuses a caller with no grant to administer the package, before npm is asked", async () => {
+    await t.mutation(mutation("connection:allow"), { connection: id, organization: ORGANIZATION, holder: "repository:site", grants: [everyPackage("publish")] });
+    expect(await remove(SITE)).toEqual({ status: "refused", reason: expect.stringContaining(`has no grant of "administer" on the package "@acme/site"`) });
+    expect(npm.requests).toEqual([]);
+    expect(unpublished()).toBe(false);
+  });
+
+  test("refuses a repository the package isn't bound to, though it may administer every package, before npm is asked", async () => {
+    expect(await remove(DOCS)).toEqual({ status: "refused", reason: "@acme/site is provisioned for another code repository" });
+    expect(npm.requests).toEqual([]);
+    expect(unpublished()).toBe(false);
+    expect(await rows()).toMatchObject([{ packageName: "@acme/site", codeRepositoryId: "site" }]);
+  });
+
+  test("refuses while another call holds the package's claim, before npm is asked", async () => {
+    await t.run(async (ctx) => { await ctx.db.insert("provisioningClaims", { packageName: "@acme/site", holder: "other-job", expiresAt: Date.now() + 60_000 }); });
+    expect(await remove(SITE)).toEqual({ status: "refused", reason: "another call is changing @acme/site; remove it again in 10 seconds" });
+    expect(npm.requests).toEqual([]);
+    expect(unpublished()).toBe(false);
   });
 });
 

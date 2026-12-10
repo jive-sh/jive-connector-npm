@@ -97,7 +97,7 @@ const passkeyIdOf = (call: ResourceCall): Effect.Effect<string | undefined, Syst
  * Asks the installing deployment to sign npm's page with the organization's passkey, then reads the one-time result.
  * When that cannot be finished, the page stays for the next call. The connector does not hold the key.
  */
-type PasskeyWrite = "access" | "provision";
+type PasskeyWrite = "access" | "provision" | "remove";
 
 const withSecurityKey = <A>(
   call: ResourceCall,
@@ -187,6 +187,21 @@ const resumePasskey = (
 const notAName = (packageName: string) => refused(`${JSON.stringify(packageName)} isn't a name npm gives a package`);
 
 const notBoundHere = (packageName: string) => refused(`${packageName} is provisioned for another code repository`);
+
+/**
+ * npm's security-key page for a removal, for a person: a removal can't answer `passkeyApproval` (jive-abstract-connector
+ * 0.10.0's contract). Once the page is approved, the next removal sends npm's one-time result.
+ */
+const personNeededFor = (approval: PasskeyApproval) => ({
+  status: "personNeeded" as const,
+  reason: `${approval.reason}; approve it on npm's page, then remove the package again`,
+  url: approval.url,
+});
+
+/** npm's unpublish policy keeps the package; a later removal can succeed once the conditions npm named no longer hold. */
+const keptByPolicy = (packageName: string, criteria: ReadonlyArray<string>) =>
+  refused(`npm keeps ${packageName} under its unpublish policy (https://docs.npmjs.com/policies/unpublish)${
+    criteria.length === 0 ? "" : `: it ${criteria.join(", ")}`}. Nothing changed; remove it again once that no longer holds`);
 
 type Access = "public" | "restricted";
 type Publisher = { readonly repository: { readonly owner: string; readonly name: string }; readonly workflowFile: string; readonly environment: string };
@@ -517,16 +532,37 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
         const known = knownPublishers(yield* onNpm(Effect.gen(function* () { return yield* (yield* NpmRegistry).listTrustedPublishers({ packageName: id, account: token }); })));
         return { status: "ready" as const, resource: resourceOf({ name: id, access: current, publishers: known }) };
       }),
-      // npm unpublishes only within its policy and only for a person; Jive never deletes a published package.
-      remove: ({ id, ctx, caller, immutableIds }) => Effect.gen(function* () {
+      // Unpublishes every version. npm's policy decides whether the package can go, and a refusal is never retried here.
+      remove: (call) => Effect.gen(function* () {
+        const { id, ctx, caller, token, immutableIds } = call;
         if (immutableIds !== null) return pinnedName();
         if (!isPackageName(id)) return notAName(id);
         const owner = yield* run(() => ctx.runQuery(internal.resource.packageOwner, { packageName: id }));
         const maybeRepository = repositoryOf(caller.holder);
         if (Option.isSome(maybeRepository) && owner !== null && owner !== maybeRepository.value) return notBoundHere(id);
-        const exists = yield* onNpm(Effect.gen(function* () { return yield* (yield* NpmRegistry).packageExists(id); }));
-        if (!exists) return { status: "missing" as const };
-        return { status: "personNeeded" as const, reason: "only a person removes a package from npm", url: `https://www.npmjs.com/package/${id}/access` };
+        // The package's claim keeps a removal from running beside its provisioning or another removal.
+        const holder = crypto.randomUUID();
+        const claimed = yield* run(() => ctx.runMutation(internal.resource.claim, { packageName: id, holder, expiresInMs: CLAIM_MS }));
+        if (!claimed) return refused(`another call is changing ${id}; remove it again in ${RETRY_AFTER_SECONDS} seconds`);
+        const work = Effect.gen(function* () {
+          const resumed = yield* resumePasskey(call, id, "remove");
+          if (resumed.waiting !== undefined) return personNeededFor(resumed.waiting);
+          const outcome = yield* onNpm(Effect.gen(function* () {
+            const npm = yield* NpmRegistry;
+            return yield* withSecurityKey(
+              call, id, `unpublish ${id}`, "remove",
+              yield* npm.unpublish({ packageName: id, account: token, otp: resumed.otp }),
+              (otp) => Effect.gen(function* () { return yield* npm.unpublish({ packageName: id, account: token, otp }); }),
+            );
+          }));
+          if (outcome.status === "passkeyApproval") return personNeededFor(outcome);
+          const unpublished = outcome.value;
+          if (unpublished.status === "refusedByPolicy") return keptByPolicy(id, unpublished.criteria);
+          // npm no longer has the package, so nothing this component keeps about it holds.
+          yield* run(() => ctx.runMutation(internal.resource.forgetPackage, { packageName: id, holder }));
+          return unpublished.status === "unpublished" ? { status: "removed" as const } : { status: "missing" as const };
+        });
+        return yield* pipe(work, Effect.ensuring(pipe(run(() => ctx.runMutation(internal.resource.release, { packageName: id, holder })), Effect.ignore)));
       }),
     },
   },

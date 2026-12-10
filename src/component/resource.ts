@@ -157,13 +157,30 @@ export const recordProvisioned = internalMutation({
   },
 });
 
+/**
+ * Forgets a package npm no longer has while its removal still holds the package's claim: its binding to a repository,
+ * a reservation, and any approval waiting on npm's page. If the claim was lost meanwhile, the next removal forgets them.
+ */
+export const forgetPackage = internalMutation({
+  args: { packageName: v.string(), holder: v.string() },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    if (!(await hasActiveClaim(ctx, args))) return null;
+    const approval = await ctx.db.query("passkeyApprovals").withIndex("by_package_name", (q) => q.eq("packageName", args.packageName)).unique();
+    for (const row of [await packageByName(ctx, args.packageName), await reservationByName(ctx, args.packageName), approval]) {
+      if (row !== null) await ctx.db.delete(row._id);
+    }
+    return null;
+  },
+});
+
 const passkeyApprovalRow = v.object({
   pageUrl: v.string(),
   pollUrl: v.string(),
   reason: v.string(),
   rpId: v.string(),
   passkeyId: v.optional(v.string()),
-  write: v.union(v.literal("access"), v.literal("provision")),
+  write: v.union(v.literal("access"), v.literal("provision"), v.literal("remove")),
 });
 
 /** Remembers npm's page for a write the organization's passkey still has to approve. */

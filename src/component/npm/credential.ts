@@ -18,5 +18,5 @@ export const EVERY_RESOURCE_TYPE: ReadonlyArray<ResourceTypeRef> = Object.keys(p
 /** What a sign-in asks npm for, whichever types are checked: npm's browser login has nothing narrower to ask for. */
 export const credentialFor = (): { readonly request: SystemRequest; readonly warning: string } => ({
   request: { scopes: [], parameters: {} },
-  warning: "This two-hour session acts as your npm account, with its permissions on packages and organizations, including any rights to publish packages or change who can publish them. npm may ask for your security key before a change.",
+  warning: "This two-hour session acts as your npm account, with its permissions on packages and organizations, including any rights to publish packages, change who can publish them or unpublish them. npm may ask for your security key before a change.",
 });

@@ -9,6 +9,7 @@ import {
   type INpmRegistry,
   type PackageAccess,
   type SecondFactorRequired,
+  type Unpublished,
   type WriteAnswer,
   type WriteAsAccount,
 } from "./interface";
@@ -17,13 +18,10 @@ import { packTarball, toBase64 } from "./tarball";
 
 /**
  * Wire formats and endpoints are npm's, read from its source, since npm documents no HTTP API for publishing or
- * trusted publishers: `libnpmpublish` (publish), `lib/commands/trust/*.js` (trust, including `revoke`'s DELETE),
- * `lib/utils/get-identity.js` (`/-/whoami`), `lib/commands/owner.js` (maintainers), and the 401 body
- * `{ authUrl, doneUrl }` (the page where the account's security key is used).
+ * trusted publishers: `libnpmpublish` (publish, and unpublish's read and DELETE), `lib/commands/trust/*.js` (trust,
+ * including `revoke`'s DELETE), `lib/utils/get-identity.js` (`/-/whoami`), `lib/commands/owner.js` (maintainers), and
+ * the 401 body `{ authUrl, doneUrl }` (the page where the account's security key is used).
  */
-
-/** Abbreviated package metadata: what `npm install` asks for, a fraction of the full document. */
-const ABBREVIATED_METADATA = "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*";
 
 /** What `npm trust github --allow-publish` grants. */
 const PUBLISH_PERMISSION = "createPackage";
@@ -79,6 +77,56 @@ const ExchangedToken = Schema.fromJsonString(Schema.Struct({
  */
 const NO_PUBLISHER_STATUSES: ReadonlyArray<number> = [401, 404];
 
+/**
+ * The parts of a package's document that unpublishing reads, as npm's primary holds it (`?write=true`): the revision the
+ * DELETE names, and npm's mark of a package unpublished before. npm keeps that package's document with no `versions`
+ * and an object at `time.unpublished` (its answer for tinyphp-bootstrap, read 2026-12-10).
+ */
+const WriteDocument = Schema.fromJsonString(Schema.Struct({
+  _rev: Schema.NonEmptyString,
+  versions: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
+  time: Schema.optionalKey(Schema.Struct({ unpublished: Schema.optionalKey(Schema.NullOr(Schema.Struct({}))) })),
+}));
+
+function unpublishedBefore(document: typeof WriteDocument.Type): boolean {
+  const unpublished = document.time?.unpublished;
+  const noVersion = document.versions === undefined || Object.keys(document.versions).length === 0;
+  return noVersion && unpublished !== undefined && unpublished !== null;
+}
+
+/** A registry error's text, where npm-registry-fetch reads it for the message npm's CLI prints: `error`, then `message`. */
+const RegistryError = Schema.fromJsonString(Schema.Struct({ error: Schema.optionalKey(Schema.String), message: Schema.optionalKey(Schema.String) }));
+
+/**
+ * How npm refuses an unpublish its policy doesn't allow: E405 whose error reads "You can no longer unpublish this
+ * package.\nFailed criteria:\nhas dependent packages in the registry, has too many downloads\n\nPlease deprecate it
+ * instead: ..." (https://github.com/npm/feedback/discussions/785#discussioncomment-4783088, 2023), and E400 with no
+ * criteria before 2020 (https://github.com/npm/npm/issues/18505). Both were refusals of one version; npm's sentence, not
+ * its status, says the refusal is its policy's.
+ */
+const POLICY_REFUSAL = "You can no longer unpublish this package";
+const FAILED_CRITERIA = "Failed criteria:";
+/** npm names each failed condition in a short phrase; nothing else in the answer is passed on. */
+const CRITERION = /^[\x20-\x7e]{1,200}$/;
+const MOST_CRITERIA = 10;
+
+/** The conditions npm names as failed when its unpublish policy keeps the package; none when the answer is anything else. */
+function policyRefusal(answer: RegistryAnswer): Option.Option<ReadonlyArray<string>> {
+  if (answer.status < 400 || answer.status >= 500) return Option.none();
+  return pipe(
+    Schema.decodeUnknownOption(RegistryError)(answer.text),
+    Option.flatMap(({ error, message }) => Option.fromUndefinedOr(error !== undefined ? error : message)),
+    Option.filter((text) => text.trimStart().startsWith(POLICY_REFUSAL)),
+    Option.map((text) => {
+      const start = text.indexOf(FAILED_CRITERIA);
+      if (start < 0) return [];
+      // The criteria run to the first blank line, separated by commas.
+      const [listed = ""] = text.slice(start + FAILED_CRITERIA.length).split(/\r?\n\s*\r?\n/);
+      return listed.split(/[,\r\n]/).map((criterion) => criterion.trim()).filter((criterion) => CRITERION.test(criterion)).slice(0, MOST_CRITERIA);
+    }),
+  );
+}
+
 /** One registry response, its body read once, so reading the security-key page doesn't consume it. */
 interface RegistryAnswer {
   readonly status: number;
@@ -133,15 +181,28 @@ class NpmRegistryImpl implements INpmRegistry {
     private readonly registryUrl: string,
   ) {}
 
-  *packageExists(packageName: string): Effect.fn.Return<boolean, RegistryRequestFailed> {
-    const operation = `check whether ${packageName} exists`;
-    const answer = yield* this.send(operation, pipe(
-      HttpClientRequest.get(yield* this.packageUrl(operation, packageName)),
-      HttpClientRequest.setHeader("accept", ABBREVIATED_METADATA),
-    ));
-    if (answer.status === 200) return true;
-    if (answer.status === 404) return false;
-    return yield* this.unexpected(operation, answer);
+  *unpublish(input: WriteAsAccount): Effect.fn.Return<WriteAnswer<Unpublished>, RegistryRequestFailed> {
+    const operation = `unpublish ${input.packageName}`;
+    const url = yield* this.packageUrl(operation, input.packageName);
+    // libnpmpublish's unpublish: both requests carry the account and, after npm's page, its one-time result.
+    const read = yield* this.sendWrite(operation, pipe(
+      HttpClientRequest.get(`${url}?write=true`),
+      HttpClientRequest.setHeader("accept", "application/json"),
+    ), input);
+    if (read.status === "secondFactorRequired") return read;
+    if (read.value.status === 404) return { status: "done", value: { status: "missing" } };
+    if (read.value.status !== 200) return yield* this.unexpected(operation, read.value);
+    const document = yield* this.decode(operation, WriteDocument, read.value);
+    if (unpublishedBefore(document)) return { status: "done", value: { status: "missing" } };
+    // One DELETE of the current revision removes every version.
+    const deleted = yield* this.sendWrite(operation, HttpClientRequest.delete(`${url}/-rev/${encodeURIComponent(document._rev)}`), input);
+    if (deleted.status === "secondFactorRequired") return deleted;
+    if (succeeded(deleted.value)) return { status: "done", value: { status: "unpublished" } };
+    // Gone since the read: npm's CLI takes a 404 as unpublished too.
+    if (deleted.value.status === 404) return { status: "done", value: { status: "missing" } };
+    const maybeCriteria = policyRefusal(deleted.value);
+    if (Option.isSome(maybeCriteria)) return { status: "done", value: { status: "refusedByPolicy", criteria: maybeCriteria.value } };
+    return yield* this.unexpected(operation, deleted.value);
   }
 
   *maintainers(packageName: string): Effect.fn.Return<Option.Option<ReadonlyArray<string>>, RegistryRequestFailed> {
