@@ -46,6 +46,8 @@ The installing app verifies the caller’s organization and role. An owner conne
 
 Use `connection.allow` to assign grants to a verified holder such as `repository:<id>`. A grant names a resource type, resource instance, and permission. Creation and reads use the `package` grant with `publish` permission. Updates and removal use `administer`. npm exposes no immutable resource ID, so a grant requiring one fails closed.
 
+A Jive workflow declares a named `package` and the permissions it needs. Its organization binds the name to a package on its own npm connector. Publishing from CI separately requires a verified repository job and a trusted publisher for that package.
+
 ## Provision a package
 
 Call `packages.create` with the repository’s verified caller and the package name, access, and publisher. For a Jive pipeline, the trusted publisher names the GitHub repository, the caller’s `pipeline.yml`, and its deploy environment.
