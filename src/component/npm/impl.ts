@@ -26,6 +26,16 @@ import { packTarball, toBase64 } from "./tarball";
 /** What `npm trust github --allow-publish` grants. */
 const PUBLISH_PERMISSION = "createPackage";
 
+/**
+ * Why npm answers 403 to a trusted-publisher call with a token it accepts elsewhere: its trust endpoints refuse a
+ * granular access token that bypasses two-factor authentication, which is what a CI's long-lived token is
+ * (https://docs.npmjs.com/cli/v11/commands/npm-trust/#prerequisites). Only a person's npm sign-in can set the publisher up.
+ */
+const TRUST_REFUSED_TOKEN =
+  "npm answered 403 to the connection's token. npm's trusted-publisher calls refuse a granular access token that bypasses two-factor authentication " +
+  "(https://docs.npmjs.com/cli/v11/commands/npm-trust/#prerequisites). An organization owner sets up this package's trusted publisher once " +
+  "with \"Set up trusted publishing\" on the npm connector in Jive's Connectors page, then deploys again";
+
 const TrustConfigs = Schema.fromJsonString(Schema.Array(Schema.Struct({
   id: Schema.String,
   type: Schema.String,
@@ -256,7 +266,7 @@ class NpmRegistryImpl implements INpmRegistry {
     const operation = `list the trusted publishers of ${input.packageName}`;
     const answer = yield* this.send(operation, this.authenticated(HttpClientRequest.get(yield* this.trustUrl(operation, input.packageName)), input.account));
     if (securityKeyPage(answer) !== undefined) return yield* new RegistryRequestFailed({ operation, detail: "npm asked for its security key to read them" });
-    if (answer.status !== 200) return yield* this.unexpected(operation, answer);
+    if (answer.status !== 200) return yield* this.unexpectedTrustAnswer(operation, answer);
     yield* this.logTrustConfigFields(answer);
     const configs = yield* this.decode(operation, TrustConfigs, answer);
     const published = yield* this.publishingConfigurations(input.packageName);
@@ -293,7 +303,7 @@ class NpmRegistryImpl implements INpmRegistry {
     const request = HttpClientRequest.bodyJsonUnsafe(HttpClientRequest.post(yield* this.trustUrl(operation, input.packageName)), body);
     const answer = yield* this.sendWrite(operation, request, input);
     if (answer.status === "secondFactorRequired") return answer;
-    if (!succeeded(answer.value)) return yield* this.unexpected(operation, answer.value);
+    if (!succeeded(answer.value)) return yield* this.unexpectedTrustAnswer(operation, answer.value);
     return { status: "done", value: undefined };
   }
 
@@ -305,7 +315,7 @@ class NpmRegistryImpl implements INpmRegistry {
     const request = HttpClientRequest.get(yield* this.trustUrl(operation, input.packageName));
     const answer = yield* this.sendWrite(operation, request, input);
     if (answer.status === "secondFactorRequired") return answer;
-    if (answer.value.status !== 200) return yield* this.unexpected(operation, answer.value);
+    if (answer.value.status !== 200) return yield* this.unexpectedTrustAnswer(operation, answer.value);
     const configs = yield* this.decode(operation, TrustConfigs, answer.value);
     const { repository, workflowFile, environment } = input.claims;
     return { status: "done", value: configs.some(({ type, claims, permissions }) =>
@@ -322,7 +332,7 @@ class NpmRegistryImpl implements INpmRegistry {
     const answer = yield* this.sendWrite(operation, request, input);
     if (answer.status === "secondFactorRequired") return answer;
     if (answer.value.status === 404) return { status: "done", value: false };
-    if (!succeeded(answer.value)) return yield* this.unexpected(operation, answer.value);
+    if (!succeeded(answer.value)) return yield* this.unexpectedTrustAnswer(operation, answer.value);
     return { status: "done", value: true };
   }
 
@@ -485,6 +495,11 @@ class NpmRegistryImpl implements INpmRegistry {
 
   private *unexpected(operation: string, answer: RegistryAnswer): Effect.fn.Return<never, RegistryRequestFailed> {
     return yield* new RegistryRequestFailed({ operation, detail: `it answered ${answer.status}` });
+  }
+
+  private *unexpectedTrustAnswer(operation: string, answer: RegistryAnswer): Effect.fn.Return<never, RegistryRequestFailed> {
+    if (answer.status === 403) return yield* new RegistryRequestFailed({ operation, detail: TRUST_REFUSED_TOKEN });
+    return yield* this.unexpected(operation, answer);
   }
 }
 
