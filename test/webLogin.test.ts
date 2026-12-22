@@ -49,3 +49,23 @@ test("npm's browser login keeps polling information away from the approval link 
     server.stop(true);
   }
 });
+
+test("a registry outage or rate limit while npm's sign-in is open keeps the login waiting", async () => {
+  const answers = [
+    new Response("busy", { status: 503 }),
+    new Response(null, { status: 429, headers: { "retry-after": "10" } }),
+    Response.json({ token: "npm_fixture_ephemeral_session" }),
+  ];
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => answers.shift() ?? new Response(null, { status: 404 }) });
+  const deviceCode = JSON.stringify({ poll: `${server.url.origin}/-/v1/done?sessionId=fixture`, startedAt: Date.now() });
+  try {
+    expect(await pollWebLogin(deviceCode, server.url.origin)).toEqual({ status: "pending", extraMs: 0 });
+    expect(await pollWebLogin(deviceCode, server.url.origin)).toEqual({ status: "pending", extraMs: 5000 });
+    expect(await pollWebLogin(deviceCode, server.url.origin)).toMatchObject({ status: "connected" });
+    expect(await pollWebLogin(deviceCode, server.url.origin)).toEqual({ status: "expired" });
+  } finally {
+    server.stop(true);
+  }
+  // Unreachable: the server is gone.
+  expect(await pollWebLogin(deviceCode, server.url.origin)).toEqual({ status: "pending", extraMs: 0 });
+});

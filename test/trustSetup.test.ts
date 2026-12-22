@@ -162,6 +162,95 @@ test("the first release has its own approval and publishes the placeholder befor
   }
 });
 
+test("setting up again while an earlier npm sign-in is still recorded gives a new link that survives its sign-in", async () => {
+  const t = convexTest(schema, {
+    "/convex/_generated/api.js": async () => ({}),
+    "/convex/passkeyReference.ts": async () => passkeyReference,
+    "/convex/resource.ts": async () => resource,
+    "/convex/trustData.ts": async () => trustData,
+    "/convex/trustSetup.ts": async () => trustSetup,
+  });
+  const account = "fixture-maintainer";
+  const organization = "fixture-org";
+  const target = { packageName: "fixture", repositoryId: "10", repository: { owner: "fixture", name: "fixture" }, environment: "latest" };
+  const connection = await t.run(async ({ db }) => {
+    const id = await db.insert("connections", {
+      organization, account: { id: account, name: account }, system: "npm", reach: ["*"], sealed: "unused",
+      keyVersion: 1, expiresAt: null, refreshable: false, refreshLockedUntil: 0, connectedAt: Date.now(),
+    });
+    await db.insert("grants", { connection: id, holder: `repository:${target.repositoryId}`, resourceType: "package", permission: "publish", instance: target.packageName, names: "resource" });
+    return id;
+  });
+  const prevKey = process.env.CONNECTION_KEY;
+  const prevRegistry = process.env.NPM_REGISTRY_URL;
+  const prevNow = Date.now;
+  let elapsed = 0;
+  Date.now = () => prevNow() + elapsed;
+  process.env.CONNECTION_KEY = `1:${Buffer.alloc(32, 1).toString("base64")}`;
+  // npm's browser login as registry.npmjs.org answers it: each login is a session; its done URL answers 202 with
+  // retry-after until someone signs in, then 200 with the token once, then 404 (as for any unknown session). npm forgets
+  // a login nobody signed in to after 5 minutes (measured 2026-12-22: 202 until 300 s, then 404).
+  const sessions = new Map<string, { startedAt: number; signedIn: boolean; collected: boolean }>();
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname === "/-/v1/login") {
+      const id = crypto.randomUUID();
+      sessions.set(id, { startedAt: Date.now(), signedIn: false, collected: false });
+      return Response.json({ loginUrl: `https://www.npmjs.com/login?next=/login/cli/${id}`, doneUrl: `${url.origin}/-/v1/done?sessionId=${id}` });
+    }
+    if (request.method === "GET" && url.pathname === "/-/v1/done") {
+      const session = sessions.get(url.searchParams.get("sessionId") ?? "");
+      if (session === undefined || session.collected || (!session.signedIn && Date.now() - session.startedAt >= 5 * 60_000)) return Response.json({ message: "not found" }, { status: 404 });
+      if (!session.signedIn) return new Response(null, { status: 202, headers: { "retry-after": "3" } });
+      session.collected = true;
+      return Response.json({ token: "npm_fixture_session_token" });
+    }
+    if (url.pathname === "/-/whoami") return Response.json({ username: account });
+    if (url.pathname === `/-/package/${target.packageName}/trust`) return Response.json([]);
+    return new Response(null, { status: 404 });
+  } });
+  process.env.NPM_REGISTRY_URL = server.url.origin;
+  const identity = { connection, organization, owner: "jive-owner" };
+  const signInAt = (link: string) => {
+    const session = sessions.get(link.slice(link.lastIndexOf("/") + 1));
+    if (session === undefined) throw new Error("The link is no npm login");
+    session.signedIn = true;
+  };
+  try {
+    const first = await t.action(runStart, { ...identity, targets: [target] });
+    if (first.status !== "waiting") throw new Error("Missing approval request");
+    // The page that showed the first link was reloaded, so nothing polled it. Six minutes later the owner taps Set up
+    // again.
+    elapsed += 6 * 60_000;
+    const again = await t.action(runStart, { ...identity, targets: [target] });
+    if (again.status !== "waiting" && again.status !== "working") throw new Error(`Expected an approval, got ${JSON.stringify(again)}`);
+    const request = { ...identity, requestId: again.requestId, permitted: [target] };
+    // The panel shows the link of the latest waiting reply, as the app does.
+    let shown = again;
+    while (shown.status !== "waiting") {
+      elapsed += 6_000;
+      const reply = await t.action(runPoll, request);
+      if (reply.status !== "waiting" && reply.status !== "working") throw new Error(`Expected the npm link, got ${JSON.stringify(reply)}`);
+      shown = reply;
+    }
+    expect(shown.url).not.toBe(first.url);
+    signInAt(shown.url);
+    elapsed += 30_000;
+    expect(await t.action(runPoll, request)).toMatchObject({ status: "working" });
+    // Once signed in, tapping again resumes the same request and starts no new npm login.
+    const logins = sessions.size;
+    expect(await t.action(runStart, { ...identity, targets: [target] })).toMatchObject({ requestId: again.requestId });
+    expect(sessions.size).toBe(logins);
+  } finally {
+    Date.now = prevNow;
+    server.stop(true);
+    if (prevKey === undefined) delete process.env.CONNECTION_KEY;
+    else process.env.CONNECTION_KEY = prevKey;
+    if (prevRegistry === undefined) delete process.env.NPM_REGISTRY_URL;
+    else process.env.NPM_REGISTRY_URL = prevRegistry;
+  }
+});
+
 test("a connection whose sign-in checked only organizations can't start package trust or seed publish grants", async () => {
   const t = convexTest(schema, {
     "/convex/_generated/api.js": async () => ({}),

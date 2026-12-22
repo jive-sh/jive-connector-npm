@@ -86,6 +86,8 @@ A missing or invalid identity returns `refused`. A verified job whose package ha
 
 An installing organization can use `trustSetup` with `firstRelease: true` for one package with an exact repository publish grant. This starts a separate owner approval session. After npm signs in the owner, the component checks that the package is missing, reserves its name for that repository, and uses the sealed web session to publish `0.0.0`. On a retry it resumes a package already published under that reservation. The usual publisher registration and readback follow. The owner-facing wrapper must pin the target and pass the same `firstRelease` flag to start, poll, and cancel.
 
+npm forgets a browser login nobody signed in to after 5 minutes: its done URL answers 202 until then and 404 after. So `trustSetup.start` never hands back an earlier request that is still waiting for its npm sign-in. It ends that request and opens a new npm login, so every tap gets a live link. An earlier request that already has its npm session resumes. A registry outage, rate limit or network error while the login waits keeps it waiting; a 404 ends it and answers `refused` with a reason that says to start again.
+
 ## Remove a package
 
 `packages.remove` unpublishes every version of a package from npm. The caller needs the `package` grant with `administer` permission. A repository may remove only a package that is bound to it or to no repository.

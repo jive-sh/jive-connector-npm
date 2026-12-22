@@ -82,7 +82,17 @@ export const start = action({
     const prior = await ctx.runQuery(api.trustData.active, identity);
     const account = await ctx.runQuery(internal.trustData.connectedAccount, { organization: args.organization, connection: args.connection });
     if (account === null) return refused("The npm account is no longer connected.");
-    if (prior !== null) return { status: "working", requestId: prior, account: account.name, count: targets.length, pollAfterMs: POLL_MS };
+    if (prior !== null) {
+      // A request still waiting for its npm sign-in is replaced: npm forgets such a login after 5 minutes, so its link may be dead.
+      const leaseId = crypto.randomUUID();
+      const claimed = await ctx.runMutation(internal.trustData.lock, { ...identity, requestId: prior, leaseId });
+      if (claimed !== null && !claimed.locked) return { status: "working", requestId: prior, account: account.name, count: targets.length, pollAfterMs: POLL_MS };
+      if (claimed !== null) {
+        const state = await readState(claimed.row);
+        if (state?.kind === "trust") return saveState(ctx, claimed.row, leaseId, state);
+        await end(ctx, claimed.row, leaseId, state);
+      }
+    }
     const login = await beginWebLogin(registry()).catch(() => null);
     if (!login?.verificationUrlComplete) return refused("npm could not start the approval session.");
     const pending = { ...args, account: account.name, expiresAt: Date.now() + TTL };
@@ -142,7 +152,7 @@ async function resume(ctx: ActionCtx, row: RequestRow, leaseId: string, state: S
       current = { ...current, securityKeyAttempted: true };
     }
     const login = await pollWebLogin(current.login, registry());
-    if (login.status === "expired") return stop("The npm approval session expired.");
+    if (login.status === "expired") return stop("The npm sign-in link expired. Start again to get a new link.");
     if (login.status === "pending") return saveState(ctx, row, leaseId, { ...current, notBefore: Date.now() + LOGIN_POLL_MS + login.extraMs });
     const name = await npm(Effect.gen(function* () { return yield* (yield* NpmRegistry).username({ token: login.token }); })).catch(() => null);
     if (name?.toLowerCase() !== row.account.toLowerCase()) {
@@ -167,7 +177,7 @@ async function resume(ctx: ActionCtx, row: RequestRow, leaseId: string, state: S
   if (state.approval !== undefined) {
     const result = await pollWebApproval(state.approval.poll, registry());
     if (result.status === "pending") return saveState(ctx, row, leaseId, { ...state, notBefore: Date.now() + LOGIN_POLL_MS });
-    if (result.status === "expired") return stop("The npm approval expired.");
+    if (result.status === "expired") return stop("The npm approval link expired. Start again to get a new link.");
     otp = result.otp;
   }
   const ask = (oneTime?: string) => {
@@ -213,7 +223,7 @@ export const poll = action({
   handler: async (ctx, { permitted, ...args }): Promise<TrustSetupReply> => {
     const leaseId = crypto.randomUUID();
     const claimed = await ctx.runMutation(internal.trustData.lock, { ...args, leaseId });
-    if (claimed === null) return refused("The npm approval session expired.");
+    if (claimed === null) return refused("This npm approval already ended. Start again to get a new link.");
     if (!claimed.locked) return { status: "working", requestId: args.requestId, account: claimed.account, count: claimed.count, pollAfterMs: POLL_MS };
     const { row } = claimed;
     const state = await readState(row);

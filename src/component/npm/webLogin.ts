@@ -49,8 +49,11 @@ export async function pollWebLogin(deviceCode: string, registryUrl?: string): Pr
   if (url === null || typeof startedAt !== "number" || !Number.isSafeInteger(startedAt) || startedAt + LOGIN_WINDOW_MS <= Date.now()) {
     return { status: "expired" };
   }
-  const response = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(20_000), headers: { accept: "application/json" } });
-  if (response.status === 202) {
+  // A registry outage or rate limit is no answer about the sign-in, so the login keeps waiting until its window closes.
+  const response = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(20_000), headers: { accept: "application/json" } })
+    .catch(() => null);
+  if (response === null) return { status: "pending", extraMs: 0 };
+  if (response.status === 202 || response.status === 429 || response.status >= 500) {
     const seconds = Number(response.headers.get("retry-after"));
     return { status: "pending", extraMs: Number.isSafeInteger(seconds) ? Math.max(0, Math.min(seconds, 60) * 1000 - POLL_MS) : 0 };
   }
