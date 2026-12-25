@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { verify as verifySignature } from "node:crypto";
 import { convexTest } from "convex-test";
 import { actionGeneric, createFunctionHandle, makeFunctionReference } from "convex/server";
 import { v } from "convex/values";
@@ -275,6 +276,7 @@ test("a connection whose sign-in checked only organizations can't start package 
 test("trustSetup automatically approves npm 2FA via the internal org signer handle and records connection verification", async () => {
   const keyPair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
   const publicKeySpki = Buffer.from(await crypto.subtle.exportKey("spki", keyPair.publicKey)).toString("base64");
+  const spkiPem = `-----BEGIN PUBLIC KEY-----\n${publicKeySpki}\n-----END PUBLIC KEY-----\n`;
   const credentialId = "org-trust-passkey-1";
   const challenge = toBase64Url(new Uint8Array(16).fill(11));
   let signCalls = 0;
@@ -374,7 +376,7 @@ test("trustSetup automatically approves npm 2FA via the internal org signer hand
         const signedBytes = new Uint8Array(authData.length + clientHash.length);
         signedBytes.set(authData, 0);
         signedBytes.set(clientHash, authData.length);
-        const valid = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, keyPair.publicKey, new Uint8Array(signature), signedBytes);
+        const valid = verifySignature("sha256", signedBytes, { key: spkiPem, dsaEncoding: "der" }, signature);
         if (!valid) return new Response("bad sig", { status: 401 });
         approvedAuth.add(authId);
         return Response.json({ ok: true });

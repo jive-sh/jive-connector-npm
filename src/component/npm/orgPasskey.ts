@@ -120,7 +120,7 @@ export const submitOrgPasskey = async (
         throw new Error("refused");
       }
       const signature = extractSignature(signed.signature);
-      if (signature === undefined || signature.byteLength === 0 || signature.byteLength > 512) {
+      if (signature === undefined || signature.byteLength !== 64) {
         throw new Error("refused");
       }
       signedCredentialId = signed.credentialId;
