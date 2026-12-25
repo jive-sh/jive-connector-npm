@@ -113,14 +113,16 @@ const withSecurityKey = <A>(
     const approval = yield* approveWithPasskey(call, packageName, operation, write, page);
     const accepted = webApproval(page.pageUrl, page.resultUrl, env.NPM_REGISTRY_URL ?? NPM_REGISTRY_URL);
     if (accepted === null) return approval;
-    const submitted = yield* run(async () => {
+    const signed = yield* run(async () => {
       try {
-        return await submitOrgPasskey(call.caller.organization, page.pageUrl);
+        return await submitOrgPasskey(call.ctx, call.caller.organization, accepted.page, {
+          ...(call.token.passkeyId === undefined ? {} : { credentialId: call.token.passkeyId }),
+        });
       } catch {
-        return false;
+        return { submitted: false as const, reason: "the organization's passkey could not answer npm" };
       }
     });
-    if (!submitted) return approval;
+    if (!signed.submitted) return approval;
     const polled = yield* run(() => pollWebApproval(accepted.poll, env.NPM_REGISTRY_URL));
     if (polled.status !== "approved") return approval;
     yield* run(() => call.ctx.runMutation(internal.resource.forgetPasskeyApproval, { packageName }));

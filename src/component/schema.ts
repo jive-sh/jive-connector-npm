@@ -43,12 +43,19 @@ export default defineSchema({
   }).index("by_package_name", ["packageName"]),
 
   /**
-   * The organization's keychain reference for npm, one per organization. The private key stays on the organization
-   * server. A write that needs npm's security key triggers approval through this reference.
+   * The organization's passkey reference, internal signer handle, and per-connection registration state for npm.
+   * The private key stays sealed on the organization server; signing invokes `signerHandle` (`keys:signPasskeyInternal`)
+   * in-process via `ctx.runAction` with no HTTP loopback.
    */
   passkeyReferences: defineTable({
     organization: v.string(),
-    passkeyId: v.string(),
+    passkeyId: v.optional(v.string()),
+    signerHandle: v.optional(v.string()),
+    verifiedConnections: v.optional(v.array(v.object({
+      connection: v.string(),
+      passkeyId: v.string(),
+      verifiedAt: v.number(),
+    }))),
   }).index("by_organization", ["organization"]),
 
   /** npm's page and poll URL for a write waiting on the organization's passkey. One per package. */

@@ -1,6 +1,7 @@
 import { v } from "convex/values";
 import { Effect, Option } from "effect";
 import { open, seal } from "jive-abstract-connector";
+import { NPM_RP_ID } from "../npmSecurityKey";
 import { PIPELINE_WORKFLOW_FILE } from "../oidc";
 import { api, internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
@@ -139,7 +140,14 @@ async function publishPlaceholder(ctx: ActionCtx, target: TrustTarget, account: 
   }
 }
 
-async function resume(ctx: ActionCtx, row: RequestRow, leaseId: string, state: State, permitted: TrustTarget[]): Promise<TrustSetupReply> {
+async function resume(
+  ctx: ActionCtx,
+  row: RequestRow,
+  leaseId: string,
+  state: State,
+  permitted: TrustTarget[],
+  passkeySignerHandle?: string,
+): Promise<TrustSetupReply> {
   const stop = async (reason: string) => {
     await end(ctx, row, leaseId, state);
     return refused(reason);
@@ -148,7 +156,10 @@ async function resume(ctx: ActionCtx, row: RequestRow, leaseId: string, state: S
   if (state.kind === "login") {
     let current = state;
     if (current.securityKeyAttempted !== true) {
-      await submitOrgPasskey(row.organization, current.page).catch(() => false);
+      await submitOrgPasskey(ctx, row.organization, current.page, {
+        connection: row.connection,
+        ...(passkeySignerHandle === undefined ? {} : { signerHandle: passkeySignerHandle }),
+      }).catch(() => ({ submitted: false as const, reason: "the organization's passkey could not answer npm" }));
       current = { ...current, securityKeyAttempted: true };
     }
     const login = await pollWebLogin(current.login, registry());
@@ -197,15 +208,18 @@ async function resume(ctx: ActionCtx, row: RequestRow, leaseId: string, state: S
     const page = result as SecondFactorRequired;
     const approval = webApproval(page.pageUrl, page.resultUrl, registry());
     if (approval === null) return stop("npm returned an unsupported approval step.");
-    const submitted = await submitOrgPasskey(row.organization, approval.page).catch(() => false);
-    if (submitted) {
+    const signed = await submitOrgPasskey(ctx, row.organization, approval.page, {
+      connection: row.connection,
+      ...(passkeySignerHandle === undefined ? {} : { signerHandle: passkeySignerHandle }),
+    }).catch(() => ({ submitted: false as const, reason: "the organization's passkey could not answer npm" }));
+    if (signed.submitted) {
       const polled = await pollWebApproval(approval.poll, registry());
       if (polled.status === "approved") result = await ask(polled.otp);
     }
     if (result.status === "secondFactorRequired") {
       const passkeyId = await ctx.runQuery(internal.passkeyReference.forOrganization, { organization: row.organization });
       return saveState(ctx, row, leaseId, { ...state, approval, notBefore: Date.now() + LOGIN_POLL_MS })
-        .then((reply) => reply.status === "waiting" ? { ...reply, rpId: "www.npmjs.com", ...(passkeyId === null ? {} : { passkeyId }) } : reply);
+        .then((reply) => reply.status === "waiting" ? { ...reply, rpId: NPM_RP_ID, ...(passkeyId === null ? {} : { passkeyId }) } : reply);
     }
   }
   if (result.status === "refused") return stop("That npm package already exists outside this repository's reservation.");
@@ -218,9 +232,9 @@ async function resume(ctx: ActionCtx, row: RequestRow, leaseId: string, state: S
 }
 
 export const poll = action({
-  args: { ...requestArgs, permitted: v.array(trustTarget) },
+  args: { ...requestArgs, permitted: v.array(trustTarget), passkeySignerHandle: v.optional(v.string()) },
   returns: trustSetupReply,
-  handler: async (ctx, { permitted, ...args }): Promise<TrustSetupReply> => {
+  handler: async (ctx, { permitted, passkeySignerHandle, ...args }): Promise<TrustSetupReply> => {
     const leaseId = crypto.randomUUID();
     const claimed = await ctx.runMutation(internal.trustData.lock, { ...args, leaseId });
     if (claimed === null) return refused("This npm approval already ended. Start again to get a new link.");
@@ -232,7 +246,7 @@ export const poll = action({
       return refused("The npm approval session could not be read.");
     }
     try {
-      return await resume(ctx, row, leaseId, state, permitted);
+      return await resume(ctx, row, leaseId, state, permitted, passkeySignerHandle);
     } catch {
       await end(ctx, row, leaseId, state);
       return refused("npm could not verify trusted publishing. Try again.");

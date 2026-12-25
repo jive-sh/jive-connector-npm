@@ -511,11 +511,72 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       >;
     };
     passkeyReference: {
+      configureSigner: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          organization: string;
+          passkeyId?: string;
+          signerHandle: string | null;
+        },
+        null,
+        Name
+      >;
+      markVerified: FunctionReference<
+        "mutation",
+        "internal",
+        { connection: string; organization: string; passkeyId: string },
+        | {
+            account: string;
+            connection: string;
+            passkeyId: string;
+            status: "verified";
+            verifiedAt: number;
+          }
+        | { reason: string; status: "refused" },
+        Name
+      >;
       note: FunctionReference<
         "mutation",
         "internal",
         { organization: string; passkeyId: string },
         null,
+        Name
+      >;
+      setupStatus: FunctionReference<
+        "query",
+        "internal",
+        { connection: string; organization: string },
+        | { status: "missing" }
+        | {
+            account: string;
+            connection: string;
+            instructions: string;
+            passkeyId: string | null;
+            rpId: string;
+            signerConfigured: boolean;
+            status: "ready";
+            tfaSetupUrl: string | null;
+            verified: boolean;
+            verifiedAt: number | null;
+          },
+        Name
+      >;
+      setupStatuses: FunctionReference<
+        "query",
+        "internal",
+        { organization: string },
+        Array<{
+          account: string;
+          connection: string;
+          instructions: string;
+          passkeyId: string | null;
+          rpId: string;
+          signerConfigured: boolean;
+          tfaSetupUrl: string | null;
+          verified: boolean;
+          verifiedAt: number | null;
+        }>,
         Name
       >;
     };
@@ -607,6 +668,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           firstRelease?: true;
           organization: string;
           owner: string;
+          passkeySignerHandle?: string;
           permitted: Array<{
             environment: string;
             packageName: string;
