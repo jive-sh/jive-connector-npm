@@ -74,8 +74,10 @@ export async function endWebSession(token: string, registryUrl?: string): Promis
 
 /** npm's web OTP flow uses a separate approval page and result endpoint. */
 export function webApproval(pageUrl: string, resultUrl: string, registryUrl?: string) {
-  const page = queryUrl(pageUrl, NPM_LOGIN_ORIGIN, "/");
-  const poll = queryUrl(resultUrl, registry(registryUrl).origin, "/-/");
+  const base = registry(registryUrl);
+  const loopback = base.protocol === "http:" && base.hostname === "127.0.0.1";
+  const page = queryUrl(pageUrl, NPM_LOGIN_ORIGIN, "/") ?? (loopback ? queryUrl(pageUrl, base.origin, "/") : null);
+  const poll = queryUrl(resultUrl, base.origin, "/-/");
   return page === null || poll === null ? null : { page: page.href, poll: poll.href };
 }
 
