@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { verify as verifySignature } from "node:crypto";
 import { convexTest, type TestConvex } from "convex-test";
 import { actionGeneric, createFunctionHandle, makeFunctionReference } from "convex/server";
 import { v } from "convex/values";
@@ -400,6 +401,7 @@ describe("packages.create", () => {
   test("automates npm 2FA on placeholder publish and trusted publisher registration via the internal org signer handle", async () => {
     const passkeyPair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
     const publicKeySpki = Buffer.from(await crypto.subtle.exportKey("spki", passkeyPair.publicKey)).toString("base64");
+    const spkiPem = `-----BEGIN PUBLIC KEY-----\n${publicKeySpki}\n-----END PUBLIC KEY-----\n`;
     const credentialId = "org-passkey-auto-1";
     const challenge = toBase64Url(new Uint8Array(16).fill(5));
     let signCalls = 0;
@@ -453,7 +455,7 @@ describe("packages.create", () => {
           const signedBytes = new Uint8Array(authData.length + clientHash.length);
           signedBytes.set(authData, 0);
           signedBytes.set(clientHash, authData.length);
-          const valid = await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, passkeyPair.publicKey, new Uint8Array(signature), signedBytes);
+          const valid = verifySignature("sha256", signedBytes, { key: spkiPem, dsaEncoding: "der" }, signature);
           if (!valid) return new Response("bad sig", { status: 401 });
           approvedAuth.add(authId);
           return Response.json({ ok: true });

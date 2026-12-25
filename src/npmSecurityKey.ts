@@ -91,6 +91,7 @@ export const npmPasskeySetup = (input: { readonly account: string; readonly orga
 
 export interface NpmSecurityKeySign {
   readonly credentialId: string;
+  /** 64-byte raw IEEE P1363 P-256 ECDSA signature (`r || s`), encoded to ASN.1 DER before posting. */
   readonly signature: Uint8Array;
 }
 
@@ -132,6 +133,62 @@ const sha256 = async (bytes: Uint8Array): Promise<Uint8Array<ArrayBuffer>> => {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   return new Uint8Array(await crypto.subtle.digest("SHA-256", copy));
+};
+
+const encodeDerInteger = (bytes: Uint8Array): Uint8Array => {
+  let start = 0;
+  while (start < bytes.length - 1 && bytes[start] === 0) start++;
+  const needsZeroPad = (bytes[start]! & 0x80) !== 0;
+  const trimmedLength = bytes.length - start;
+  const contentLength = trimmedLength + (needsZeroPad ? 1 : 0);
+  const out = new Uint8Array(2 + contentLength);
+  out[0] = 0x02;
+  out[1] = contentLength;
+  let offset = 2;
+  if (needsZeroPad) out[offset++] = 0x00;
+  out.set(bytes.subarray(start), offset);
+  return out;
+};
+
+/**
+ * Converts a 64-byte raw IEEE P1363 P-256 ECDSA signature (`r || s`, as returned by WebCrypto `crypto.subtle.sign`
+ * and `keys:signPasskeyInternal`) into canonical ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }` per W3C WebAuthn §6.5.1.
+ */
+export const rawEcdsaToDer = (raw: Uint8Array): Uint8Array => {
+  if (raw.byteLength !== 64) {
+    throw new Error(`Expected 64-byte raw P-256 ECDSA signature, got ${raw.byteLength} bytes`);
+  }
+  const r = encodeDerInteger(raw.subarray(0, 32));
+  const s = encodeDerInteger(raw.subarray(32, 64));
+  const out = new Uint8Array(2 + r.byteLength + s.byteLength);
+  out[0] = 0x30;
+  out[1] = r.byteLength + s.byteLength;
+  out.set(r, 2);
+  out.set(s, 2 + r.byteLength);
+  return out;
+};
+
+const splitSetCookieHeader = (header: string): ReadonlyArray<string> =>
+  header.split(/,(?=\s*[^=;\s,]+=)/);
+
+const extractCookieHeader = (headers: Headers): string | undefined => {
+  const raw =
+    typeof headers.getSetCookie === "function"
+      ? headers.getSetCookie()
+      : (() => {
+          const combined = headers.get("set-cookie");
+          return combined === null ? [] : splitSetCookieHeader(combined);
+        })();
+  const cookies = new Map<string, string>();
+  for (const entry of raw) {
+    const semi = entry.indexOf(";");
+    const pair = (semi === -1 ? entry : entry.slice(0, semi)).trim();
+    const eq = pair.indexOf("=");
+    if (eq <= 0 || /[\r\n]/.test(pair)) continue;
+    cookies.set(pair.slice(0, eq).trim(), pair);
+  }
+  if (cookies.size === 0) return undefined;
+  return [...cookies.values()].join("; ");
 };
 
 export const toBase64Url = (bytes: Uint8Array): string => {
@@ -301,6 +358,7 @@ export const approveNpmSecurityKey = async (input: {
     if (action.origin !== page.origin || action.username !== "" || action.password !== "" || action.hash !== "") {
       return unavailable("npm's security-key form posts somewhere other than its page");
     }
+    const derSignature = rawEcdsaToDer(signed.signature);
     const assertion = {
       type: "public-key",
       id: signed.credentialId,
@@ -308,7 +366,7 @@ export const approveNpmSecurityKey = async (input: {
       response: {
         clientDataJSON: toBase64Url(clientDataJSON),
         authenticatorData: toBase64Url(authenticatorData),
-        signature: toBase64Url(signed.signature),
+        signature: toBase64Url(derSignature),
         userHandle: null,
       },
       clientExtensionResults: {},
@@ -322,16 +380,19 @@ export const approveNpmSecurityKey = async (input: {
     if (context.originalUrl !== undefined) body.originalUrl = context.originalUrl;
     body.csrftoken = context.csrftoken;
     body.errorCount = 0;
+    const cookie = extractCookieHeader(response.headers);
+    const postHeaders: Record<string, string> = {
+      "content-type": "application/json",
+      "x-requested-with": "XMLHttpRequest",
+      "manifest-hash": context.hash,
+      [context.headerName]: "1",
+    };
+    if (cookie !== undefined) postHeaders.cookie = cookie;
     const posted = await fetchImpl(action, {
       method: "POST",
       redirect: "manual",
       signal: AbortSignal.timeout(20_000),
-      headers: {
-        "content-type": "application/json",
-        "x-requested-with": "XMLHttpRequest",
-        "manifest-hash": context.hash,
-        [context.headerName]: "1",
-      },
+      headers: postHeaders,
       body: JSON.stringify(body),
     });
     if (posted.status === 403 || posted.headers.has("cf-mitigated")) return unavailable("npm's security-key page is behind a challenge");
