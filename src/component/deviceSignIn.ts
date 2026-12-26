@@ -4,6 +4,7 @@ import { npmBlob } from "../blob";
 import { api } from "./_generated/api";
 import { env } from "./_generated/server";
 import { connector } from "./connector";
+import { npmRegistryUrl } from "./npm/registryUrl";
 import { beginWebLogin, endWebSession, NPM_LOGIN_ORIGIN, pollWebLogin } from "./npm/webLogin";
 
 const deviceSignIn = defineDeviceSignIn({
@@ -12,27 +13,30 @@ const deviceSignIn = defineDeviceSignIn({
   begin: async ({ requested }) => {
     const asked = connector.request(requested);
     if (asked.status === "refused") return asked;
-    return Option.match(await beginWebLogin(env.NPM_REGISTRY_URL), {
+    return Option.match(await beginWebLogin(npmRegistryUrl()), {
       onNone: () => ({ status: "failed" as const }),
       onSome: (grant) => ({ status: "granted" as const, grant }),
     });
   },
   approve: async (ctx, { organization, deviceCode, requested }): Promise<DeviceSignInAttempt> => {
-    const result = await pollWebLogin(deviceCode, env.NPM_REGISTRY_URL).catch(() => null);
-    if (result === null) return { status: "retry", extraMs: 0 };
+    const maybeResult = await pollWebLogin(deviceCode, npmRegistryUrl()).then((polled) => Option.some(polled), () => Option.none());
+    if (Option.isNone(maybeResult)) return { status: "retry", extraMs: 0 };
+    const result = maybeResult.value;
     if (result.status === "pending") return { status: "retry", extraMs: result.extraMs };
     if (result.status === "expired") return result;
-    const answer = await ctx.runAction(api.connection.connect, {
-      organization, reach: ["*"], requested, blob: npmBlob({ token: result.token, endable: true, sessionExpiresAt: result.expiresAt }),
-    }).catch(() => null);
-    if (answer?.status === "connected") {
+    const blob = npmBlob({ token: result.token, endable: true, maybeSessionExpiresAt: Option.some(result.expiresAt), maybePasskeyId: Option.none() });
+    const maybeAnswer = await ctx.runAction(api.connection.connect, { organization, reach: ["*"], requested, blob })
+      .then((connected) => Option.some(connected), () => Option.none());
+    if (Option.isNone(maybeAnswer)) return { status: "refused", reason: "npm could not complete the sign-in." };
+    const answer = maybeAnswer.value;
+    if (answer.status === "connected") {
       return {
         status: "connected", account: answer.account.name, maybeConnectionId: Option.some(answer.connection),
         maybePreviousNotEnded: "previousNotEnded" in answer && typeof answer.previousNotEnded === "string" ? Option.some(answer.previousNotEnded) : Option.none(),
       };
     }
-    if (answer !== null) await endWebSession(result.token, env.NPM_REGISTRY_URL).catch(() => false);
-    return answer ?? { status: "refused", reason: "npm could not complete the sign-in." };
+    await endWebSession(result.token, npmRegistryUrl()).catch(() => false);
+    return answer;
   },
 });
 

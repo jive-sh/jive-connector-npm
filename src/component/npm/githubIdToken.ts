@@ -1,6 +1,7 @@
-import { Data, Effect, Schema, pipe } from "effect";
+import { Data, Effect, Option, Schema, pipe } from "effect";
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
 import { NPM_AUDIENCE, PIPELINE_WORKFLOW_FILE } from "../../oidc";
+import { repositoryNameOf } from "./names";
 
 export const GITHUB_ACTIONS_JWKS_URL = "https://token.actions.githubusercontent.com/.well-known/jwks";
 export const GITHUB_ACTIONS_ISSUER = "https://token.actions.githubusercontent.com";
@@ -43,13 +44,11 @@ const deployClaims = (claims: unknown) => Effect.gen(function* () {
     Schema.decodeUnknownEffect(DeployClaims)(claims),
     Effect.mapError(() => error("it lacks the required claims for a protected deploy job of the shared pipeline")),
   );
-  const match = /^([^/]+)\/([^/]+)\/\.github\/workflows\/([^@/]+)@(.+)$/.exec(job.workflow_ref);
-  if (match === null || (match[1] + "/" + match[2]).toLowerCase() !== job.repository.toLowerCase()
-    || match[3] !== PIPELINE_WORKFLOW_FILE || match[4] !== job.ref) {
-    return yield* error("it isn't from this repository's " + PIPELINE_WORKFLOW_FILE + " on the allowed ref");
-  }
-  const [owner, name] = job.repository.split("/");
-  return { ...job, repositoryName: { owner: owner!, name: name! } };
+  const maybeName = Option.filter(repositoryNameOf(job.repository), ({ owner, name }) =>
+    job.workflow_ref.toLowerCase().startsWith(`${owner}/${name}/`.toLowerCase())
+    && job.workflow_ref.slice(`${owner}/${name}/`.length) === `.github/workflows/${PIPELINE_WORKFLOW_FILE}@${job.ref}`);
+  if (Option.isNone(maybeName)) return yield* error("it isn't from this repository's " + PIPELINE_WORKFLOW_FILE + " on the allowed ref");
+  return { ...job, repositoryName: maybeName.value };
 });
 
 /** GitHub's key set, with jose's caching and cooldown. A key set injected by tests replaces it. */
@@ -90,7 +89,8 @@ export function verifyIdToken(input: {
 export function verifyNpmPublishJob(input: {
   readonly verifiedJiveIdentity: unknown;
   readonly idToken: string;
-  readonly keys?: JWTVerifyGetKey;
+  /** Keys to check the token with; none for GitHub's own. */
+  readonly maybeKeys: Option.Option<JWTVerifyGetKey>;
 }) {
   return Effect.gen(function* () {
     yield* pipe(
@@ -98,7 +98,7 @@ export function verifyNpmPublishJob(input: {
       Effect.mapError(() => error("the server has no authenticated GitHub Actions identity")),
     );
     const jive = yield* deployClaims(input.verifiedJiveIdentity);
-    const npm = yield* signedNpmDeploy({ idToken: input.idToken, keys: input.keys ?? githubKeySet(GITHUB_ACTIONS_JWKS_URL) });
+    const npm = yield* signedNpmDeploy({ idToken: input.idToken, keys: Option.getOrElse(input.maybeKeys, () => githubKeySet(GITHUB_ACTIONS_JWKS_URL)) });
     if (npm.repository_id !== jive.repository_id || npm.repository_owner_id !== jive.repository_owner_id
       || npm.repository.toLowerCase() !== jive.repository.toLowerCase()) {
       return yield* error("the two audiences identify different GitHub repositories or owners");

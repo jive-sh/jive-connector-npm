@@ -1,4 +1,5 @@
 import { v } from "convex/values";
+import { Option } from "effect";
 import { internalMutation, internalQuery, mutation, type MutationCtx, type QueryCtx } from "./_generated/server";
 
 /**
@@ -12,16 +13,15 @@ const isValidOrganization = (organization: string): boolean =>
 const isValidPasskeyId = (passkeyId: string): boolean =>
   passkeyId.length > 0 && passkeyId.length <= 200 && !/[\s\r\n]/.test(passkeyId);
 
-const refByOrganization = (ctx: QueryCtx | MutationCtx, organization: string) =>
-  ctx.db.query("passkeyReferences").withIndex("by_organization", (q) => q.eq("organization", organization)).unique();
+const referenceOf = async (ctx: QueryCtx | MutationCtx, organization: string) =>
+  Option.fromNullOr(await ctx.db.query("passkeyReferences").withIndex("by_organization", (q) => q.eq("organization", organization)).unique());
 
-async function keep(ctx: MutationCtx, { organization, passkeyId }: { readonly organization: string; readonly passkeyId: string }): Promise<null> {
-  if (!isValidOrganization(organization) || !isValidPasskeyId(passkeyId)) return null;
-  const existing = await refByOrganization(ctx, organization);
-  if (existing === null) await ctx.db.insert("passkeyReferences", { organization, passkeyId });
+async function keep(ctx: MutationCtx, { organization, passkeyId }: { readonly organization: string; readonly passkeyId: string }): Promise<void> {
+  if (!isValidOrganization(organization) || !isValidPasskeyId(passkeyId)) return;
+  const maybeExisting = await referenceOf(ctx, organization);
+  if (Option.isNone(maybeExisting)) await ctx.db.insert("passkeyReferences", { organization, passkeyId });
   // A replacement drops what 0.4.0 kept beside it: a signer handle that no longer works, and unproven verifications.
-  else if (existing.passkeyId !== passkeyId) await ctx.db.replace(existing._id, { organization, passkeyId });
-  return null;
+  else if (!Option.contains(Option.fromUndefinedOr(maybeExisting.value.passkeyId), passkeyId)) await ctx.db.replace(maybeExisting.value._id, { organization, passkeyId });
 }
 
 const referenceArgs = { organization: v.string(), passkeyId: v.string() };
@@ -35,5 +35,9 @@ export const noteAccepted = internalMutation({ args: referenceArgs, returns: v.n
 export const forOrganization = internalQuery({
   args: { organization: v.string() },
   returns: v.union(v.null(), v.string()),
-  handler: async (ctx, { organization }) => (await refByOrganization(ctx, organization))?.passkeyId ?? null,
+  handler: async (ctx, { organization }) => {
+    const maybePasskeyId = Option.flatMap(await referenceOf(ctx, organization), (row) => Option.fromUndefinedOr(row.passkeyId));
+    if (Option.isNone(maybePasskeyId)) return;
+    return maybePasskeyId.value;
+  },
 });

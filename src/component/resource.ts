@@ -1,22 +1,24 @@
 import { v } from "convex/values";
-import { internalMutation, internalQuery, query, type MutationCtx, type QueryCtx } from "./_generated/server";
+import { Option, Struct } from "effect";
+import { internalMutation, internalQuery, query, type QueryCtx } from "./_generated/server";
 import { sameClaims } from "./claims";
 import { publisherAttempt } from "./validators";
 import { verifiedPublisher } from "./trustState";
 
-const packageByName = (ctx: QueryCtx | MutationCtx, packageName: string) =>
-  ctx.db.query("packages").withIndex("by_package_name", (q) => q.eq("packageName", packageName)).unique();
+const packageByName = async (ctx: QueryCtx, packageName: string) =>
+  Option.fromNullOr(await ctx.db.query("packages").withIndex("by_package_name", (q) => q.eq("packageName", packageName)).unique());
 
-const reservationByName = (ctx: QueryCtx | MutationCtx, packageName: string) =>
-  ctx.db.query("packageReservations").withIndex("by_package_name", (q) => q.eq("packageName", packageName)).unique();
+const reservationByName = async (ctx: QueryCtx, packageName: string) =>
+  Option.fromNullOr(await ctx.db.query("packageReservations").withIndex("by_package_name", (q) => q.eq("packageName", packageName)).unique());
 
-const claimByName = (ctx: MutationCtx, packageName: string) =>
-  ctx.db.query("provisioningClaims").withIndex("by_package_name", (q) => q.eq("packageName", packageName)).unique();
+const claimByName = async (ctx: QueryCtx, packageName: string) =>
+  Option.fromNullOr(await ctx.db.query("provisioningClaims").withIndex("by_package_name", (q) => q.eq("packageName", packageName)).unique());
 
-async function hasActiveClaim(ctx: MutationCtx, { packageName, holder }: { packageName: string; holder: string }) {
-  const claim = await claimByName(ctx, packageName);
-  return claim !== null && claim.holder === holder && claim.expiresAt > Date.now();
-}
+const approvalByName = async (ctx: QueryCtx, packageName: string) =>
+  Option.fromNullOr(await ctx.db.query("passkeyApprovals").withIndex("by_package_name", (q) => q.eq("packageName", packageName)).unique());
+
+const hasActiveClaim = async (ctx: QueryCtx, { packageName, holder }: { packageName: string; holder: string }) =>
+  Option.exists(await claimByName(ctx, packageName), (claim) => claim.holder === holder && claim.expiresAt > Date.now());
 
 const reservationArgs = { packageName: v.string(), codeRepositoryId: v.string(), holder: v.string() };
 const registeredPublisher = v.object({ environment: v.string(), registeredAt: v.number() });
@@ -46,8 +48,9 @@ export const instanceId = query({
   args: { packageName: v.string() },
   returns: v.union(v.null(), v.string()),
   handler: async (ctx, { packageName }) => {
-    const record = await ctx.db.query("packages").withIndex("by_package_name", (q) => q.eq("packageName", packageName)).unique();
-    return record === null ? null : record._id;
+    const maybeRecord = await packageByName(ctx, packageName);
+    if (Option.isNone(maybeRecord)) return;
+    return maybeRecord.value._id;
   },
 });
 
@@ -59,9 +62,9 @@ export const packageRecord = internalQuery({
     verifiedPublishers: v.optional(v.array(verifiedPublisher)),
   })),
   handler: async (ctx, { packageName }) => {
-    const record = await ctx.db.query("packages").withIndex("by_package_name", (q) => q.eq("packageName", packageName)).unique();
-    return record === null ? null : { codeRepositoryId: record.codeRepositoryId, trustedPublishers: record.trustedPublishers,
-      ...(record.verifiedPublishers === undefined ? {} : { verifiedPublishers: record.verifiedPublishers }) };
+    const maybeRecord = await packageByName(ctx, packageName);
+    if (Option.isNone(maybeRecord)) return;
+    return Struct.pick(maybeRecord.value, ["codeRepositoryId", "trustedPublishers", "verifiedPublishers"]);
   },
 });
 
@@ -69,10 +72,12 @@ export const packageRecord = internalQuery({
 export const packageOwner = internalQuery({
   args: { packageName: v.string() },
   returns: v.union(v.null(), v.string()),
-  handler: async (ctx, { packageName }) =>
-    (await packageByName(ctx, packageName))?.codeRepositoryId
-      ?? (await reservationByName(ctx, packageName))?.codeRepositoryId
-      ?? null,
+  handler: async (ctx, { packageName }) => {
+    const [maybeReady, maybePending] = [await packageByName(ctx, packageName), await reservationByName(ctx, packageName)];
+    if (Option.isSome(maybeReady)) return maybeReady.value.codeRepositoryId;
+    if (Option.isNone(maybePending)) return;
+    return maybePending.value.codeRepositoryId;
+  },
 });
 
 /** Takes the package's claim for `holder`; false while another unexpired claim stands. */
@@ -81,9 +86,9 @@ export const claim = internalMutation({
   returns: v.boolean(),
   handler: async (ctx, { packageName, holder, expiresInMs }) => {
     const now = Date.now();
-    const existing = await ctx.db.query("provisioningClaims").withIndex("by_package_name", (q) => q.eq("packageName", packageName)).unique();
-    if (existing !== null && existing.expiresAt > now) return false;
-    if (existing !== null) await ctx.db.delete(existing._id);
+    const maybeExisting = await claimByName(ctx, packageName);
+    if (Option.exists(maybeExisting, ({ expiresAt }) => expiresAt > now)) return false;
+    if (Option.isSome(maybeExisting)) await ctx.db.delete(maybeExisting.value._id);
     await ctx.db.insert("provisioningClaims", { packageName, holder, expiresAt: now + expiresInMs });
     return true;
   },
@@ -94,9 +99,8 @@ export const release = internalMutation({
   args: { packageName: v.string(), holder: v.string() },
   returns: v.null(),
   handler: async (ctx, { packageName, holder }) => {
-    const existing = await ctx.db.query("provisioningClaims").withIndex("by_package_name", (q) => q.eq("packageName", packageName)).unique();
-    if (existing !== null && existing.holder === holder) await ctx.db.delete(existing._id);
-    return null;
+    const maybeExisting = await claimByName(ctx, packageName);
+    if (Option.isSome(maybeExisting) && maybeExisting.value.holder === holder) await ctx.db.delete(maybeExisting.value._id);
   },
 });
 
@@ -109,11 +113,11 @@ export const reservePackage = internalMutation({
   handler: async (ctx, args) => {
     const { packageName, codeRepositoryId } = args;
     if (!(await hasActiveClaim(ctx, args))) return "claimLost" as const;
-    const ready = await packageByName(ctx, packageName);
-    const pending = await reservationByName(ctx, packageName);
-    if ((ready !== null && ready.codeRepositoryId !== codeRepositoryId)
-      || (pending !== null && pending.codeRepositoryId !== codeRepositoryId)) return "boundElsewhere" as const;
-    if (pending !== null) return { publisherAttempts: pending.publisherAttempts };
+    const maybeReady = await packageByName(ctx, packageName);
+    const maybePending = await reservationByName(ctx, packageName);
+    const isElsewhere = (row: { readonly codeRepositoryId: string }) => row.codeRepositoryId !== codeRepositoryId;
+    if (Option.exists(maybeReady, isElsewhere) || Option.exists(maybePending, isElsewhere)) return "boundElsewhere" as const;
+    if (Option.isSome(maybePending)) return { publisherAttempts: maybePending.value.publisherAttempts };
     await ctx.db.insert("packageReservations", { packageName, codeRepositoryId, publisherAttempts: [] });
     return { publisherAttempts: [] };
   },
@@ -125,10 +129,13 @@ export const prepareWrite = internalMutation({
   returns: v.boolean(),
   handler: async (ctx, args) => {
     if (!(await hasActiveClaim(ctx, args))) return false;
-    const { packageName, codeRepositoryId, publisher } = args;
-    const pending = await reservationByName(ctx, packageName);
-    if (pending === null || pending.codeRepositoryId !== codeRepositoryId) return false;
-    if (publisher !== undefined) {
+    const { packageName, codeRepositoryId } = args;
+    const maybePending = await reservationByName(ctx, packageName);
+    if (Option.isNone(maybePending) || maybePending.value.codeRepositoryId !== codeRepositoryId) return false;
+    const pending = maybePending.value;
+    const maybePublisher = Option.fromUndefinedOr(args.publisher);
+    if (Option.isSome(maybePublisher)) {
+      const publisher = maybePublisher.value;
       const previous = pending.publisherAttempts.filter((entry) => !sameClaims(entry.claims, publisher.claims));
       await ctx.db.patch(pending._id, { publisherAttempts: [...previous, publisher] });
     }
@@ -143,16 +150,17 @@ export const recordProvisioned = internalMutation({
   handler: async (ctx, args) => {
     const { packageName, codeRepositoryId, registeredPublishers, now } = args;
     if (!(await hasActiveClaim(ctx, args))) return false;
-    const pending = await reservationByName(ctx, packageName);
-    if (pending === null || pending.codeRepositoryId !== codeRepositoryId) return false;
-    const record = await packageByName(ctx, packageName);
-    if (record !== null && record.codeRepositoryId !== codeRepositoryId) return false;
-    const publishers = new Map((record?.trustedPublishers ?? []).map((one) => [one.environment, one]));
+    const maybePending = await reservationByName(ctx, packageName);
+    if (Option.isNone(maybePending) || maybePending.value.codeRepositoryId !== codeRepositoryId) return false;
+    const maybeRecord = await packageByName(ctx, packageName);
+    if (Option.exists(maybeRecord, (record) => record.codeRepositoryId !== codeRepositoryId)) return false;
+    const earlier = Option.match(maybeRecord, { onNone: () => [], onSome: (record) => record.trustedPublishers });
+    const publishers = new Map(earlier.map((one) => [one.environment, one]));
     for (const publisher of registeredPublishers) publishers.set(publisher.environment, publisher);
     const trustedPublishers = [...publishers.values()];
-    if (record === null) await ctx.db.insert("packages", { packageName, codeRepositoryId, trustedPublishers, lastProvisionedAt: now });
-    else await ctx.db.patch(record._id, { trustedPublishers, lastProvisionedAt: now });
-    await ctx.db.delete(pending._id);
+    if (Option.isNone(maybeRecord)) await ctx.db.insert("packages", { packageName, codeRepositoryId, trustedPublishers, lastProvisionedAt: now });
+    else await ctx.db.patch(maybeRecord.value._id, { trustedPublishers, lastProvisionedAt: now });
+    await ctx.db.delete(maybePending.value._id);
     return true;
   },
 });
@@ -165,12 +173,13 @@ export const forgetPackage = internalMutation({
   args: { packageName: v.string(), holder: v.string() },
   returns: v.null(),
   handler: async (ctx, args) => {
-    if (!(await hasActiveClaim(ctx, args))) return null;
-    const approval = await ctx.db.query("passkeyApprovals").withIndex("by_package_name", (q) => q.eq("packageName", args.packageName)).unique();
-    for (const row of [await packageByName(ctx, args.packageName), await reservationByName(ctx, args.packageName), approval]) {
-      if (row !== null) await ctx.db.delete(row._id);
-    }
-    return null;
+    if (!(await hasActiveClaim(ctx, args))) return;
+    const maybePackage = await packageByName(ctx, args.packageName);
+    const maybeReservation = await reservationByName(ctx, args.packageName);
+    const maybeApproval = await approvalByName(ctx, args.packageName);
+    if (Option.isSome(maybePackage)) await ctx.db.delete(maybePackage.value._id);
+    if (Option.isSome(maybeReservation)) await ctx.db.delete(maybeReservation.value._id);
+    if (Option.isSome(maybeApproval)) await ctx.db.delete(maybeApproval.value._id);
   },
 });
 
@@ -188,19 +197,10 @@ export const rememberPasskeyApproval = internalMutation({
   args: { packageName: v.string(), ...passkeyApprovalRow.fields },
   returns: v.null(),
   handler: async (ctx, args) => {
-    const row = {
-      packageName: args.packageName,
-      pageUrl: args.pageUrl,
-      pollUrl: args.pollUrl,
-      reason: args.reason,
-      rpId: args.rpId,
-      write: args.write,
-      ...(args.passkeyId === undefined ? {} : { passkeyId: args.passkeyId }),
-    };
-    const existing = await ctx.db.query("passkeyApprovals").withIndex("by_package_name", (q) => q.eq("packageName", args.packageName)).unique();
-    if (existing === null) await ctx.db.insert("passkeyApprovals", row);
-    else await ctx.db.patch(existing._id, row);
-    return null;
+    const maybeExisting = await approvalByName(ctx, args.packageName);
+    if (Option.isNone(maybeExisting)) await ctx.db.insert("passkeyApprovals", args);
+    // A passkey id left out keeps the one the row has.
+    else await ctx.db.patch(maybeExisting.value._id, args);
   },
 });
 
@@ -208,16 +208,9 @@ export const passkeyApprovalFor = internalQuery({
   args: { packageName: v.string() },
   returns: v.union(v.null(), passkeyApprovalRow),
   handler: async (ctx, { packageName }) => {
-    const row = await ctx.db.query("passkeyApprovals").withIndex("by_package_name", (q) => q.eq("packageName", packageName)).unique();
-    if (row === null) return null;
-    return {
-      pageUrl: row.pageUrl,
-      pollUrl: row.pollUrl,
-      reason: row.reason,
-      rpId: row.rpId,
-      write: row.write,
-      ...(row.passkeyId === undefined ? {} : { passkeyId: row.passkeyId }),
-    };
+    const maybeRow = await approvalByName(ctx, packageName);
+    if (Option.isNone(maybeRow)) return;
+    return Struct.omit(maybeRow.value, ["_id", "_creationTime", "packageName"]);
   },
 });
 
@@ -225,8 +218,7 @@ export const forgetPasskeyApproval = internalMutation({
   args: { packageName: v.string() },
   returns: v.null(),
   handler: async (ctx, { packageName }) => {
-    const row = await ctx.db.query("passkeyApprovals").withIndex("by_package_name", (q) => q.eq("packageName", packageName)).unique();
-    if (row !== null) await ctx.db.delete(row._id);
-    return null;
+    const maybeRow = await approvalByName(ctx, packageName);
+    if (Option.isSome(maybeRow)) await ctx.db.delete(maybeRow.value._id);
   },
 });

@@ -1,3 +1,4 @@
+import { Equal, Option } from "effect";
 import type { TrustedPublisherClaims } from "./validators";
 
 /**
@@ -10,5 +11,5 @@ export function sameClaims(a: TrustedPublisherClaims, b: TrustedPublisherClaims)
     && a.repository.owner.toLowerCase() === b.repository.owner.toLowerCase()
     && a.repository.name.toLowerCase() === b.repository.name.toLowerCase()
     && a.workflowFile === b.workflowFile
-    && a.environment === b.environment;
+    && Equal.equals(Option.fromUndefinedOr(a.environment), Option.fromUndefinedOr(b.environment));
 }

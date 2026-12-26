@@ -1,7 +1,6 @@
-import { expect, test } from "bun:test";
-import { verify as verifySignature } from "node:crypto";
+import { describe, expect, test } from "bun:test";
 import { convexTest } from "convex-test";
-import { actionGeneric, createFunctionHandle, makeFunctionReference } from "convex/server";
+import { actionGeneric, makeFunctionReference } from "convex/server";
 import { v } from "convex/values";
 import { Option } from "effect";
 import * as connection from "../src/component/connection";
@@ -9,420 +8,236 @@ import { submitOrgPasskey } from "../src/component/npm/orgPasskey";
 import * as passkeyReference from "../src/component/passkeyReference";
 import schema from "../src/component/schema";
 import {
-  approveNpmSecurityKey,
-  fromBase64Url,
-  isNpmAccountName,
-  NPM_RP_ID,
-  npmPasskeySetup,
-  npmPasskeySetupInstructions,
-  npmTfaSetupUrl,
-  rawEcdsaToDer,
-  toBase64Url,
+  approveNpmSecurityKey, bytesOfBase64Url, isNpmAccountName, NPM_RP_ID, npmPasskeySetupInstructions, npmPasskeySetupOf, npmTfaSettingsUrl, rawEcdsaToDer, toBase64Url,
 } from "../src/npmSecurityKey";
+import { withEnvironment } from "./environment";
+import { bodyOf, headerOf, json } from "./json";
+import { asking, bytesOf, CHALLENGE, Form, html, makePasskey, npmSite, pageWith } from "./passkey";
 
-const toSpkiPem = (publicKeySpkiBase64: string): string =>
-  `-----BEGIN PUBLIC KEY-----\n${publicKeySpkiBase64}\n-----END PUBLIC KEY-----\n`;
-
-const challenge = toBase64Url(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]));
-
-const page = (rpId = "127.0.0.1", allowCredentials: ReadonlyArray<{ type: "public-key"; id: string }> = [{ type: "public-key", id: "cred-1" }]) =>
-  `<!doctype html><script>window.__context__ = ${JSON.stringify({
-    headerName: "x-spiferack",
-    hash: "manifest-1",
-    name: "auth/webauthn-login",
-    context: {
-      publicKeyCredentialRequestOptions: {
-        challenge,
-        rpId,
-        timeout: 60000,
-        userVerification: "preferred",
-        allowCredentials,
-      },
-      csrftoken: "csrf-1",
-      action: "/login/security-key",
-      errorCount: 4,
-      isTfaEscalation: false,
-      isNewPublishAuthEscalation: true,
-      isNewPasswordResetFlowEscalation: false,
-      originalUrl: "/settings",
-    },
-  })}</script>`;
+const page = (rpId = "127.0.0.1", keys: ReadonlyArray<string> = ["cred-1"]) =>
+  pageWith({ ...asking(rpId, keys), errorCount: 4, isTfaEscalation: false, isNewPublishAuthEscalation: true, isNewPasswordResetFlowEscalation: false, originalUrl: "/settings" });
 
 test("posts npm's webauthn form and does not post when the page is a challenge or asks for another key", async () => {
-  let posts = 0;
-  let body: Record<string, unknown> | undefined;
-  const headers: Record<string, string> = {};
+  const posted: Array<{ readonly headers: Headers; readonly body: string }> = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    fetch(request) {
-      const url = new URL(request.url);
-      if (request.method === "GET" && url.pathname === "/challenge") {
+    fetch: async (request) => {
+      if (request.method === "GET" && new URL(request.url).pathname === "/challenge") {
         return new Response("Just a moment...", { status: 403, headers: { "cf-mitigated": "challenge" } });
       }
-      if (request.method === "GET") return new Response(page(), { headers: { "content-type": "text/html" } });
-      posts++;
-      request.headers.forEach((value, key) => { headers[key] = value; });
-      return request.json().then((parsed) => {
-        body = parsed as Record<string, unknown>;
-        return Response.json({ ok: true });
-      });
+      if (request.method === "GET") return html(page());
+      posted.push({ headers: request.headers, body: await request.text() });
+      return json({ ok: true });
     },
   });
+  const signed = new Uint8Array(64).fill(7);
   const sign = async (signedBytes: Uint8Array) => {
     expect(signedBytes.byteLength).toBe(69);
-    return { credentialId: "cred-1", signature: new Uint8Array(64).fill(7) };
+    return { credentialId: "cred-1", signature: signed };
   };
+  const pageUrl = `${server.url.origin}/auth/cli/1`;
   try {
-    const pageUrl = `${server.url.origin}/auth/cli/1`;
-    expect(await approveNpmSecurityKey({ pageUrl, sign })).toEqual({ status: "submitted" });
-    expect(posts).toBe(1);
-    expect(headers["content-type"]).toBe("application/json");
-    expect(headers["x-requested-with"]).toBe("XMLHttpRequest");
-    expect(headers["manifest-hash"]).toBe("manifest-1");
-    expect(headers["x-spiferack"]).toBe("1");
-    expect(body).toMatchObject({
-      formName: "webauthn",
-      isTfaEscalation: false,
-      isNewPublishAuthEscalation: true,
-      isNewPasswordResetFlowEscalation: false,
-      didOptForCooldown: false,
-      originalUrl: "/settings",
-      csrftoken: "csrf-1",
-      errorCount: 0,
-    });
-    const assertion = body?.webAuthnAssertion as { id: string; rawId: string; response: { signature: string; userHandle: null; clientDataJSON: string } };
-    expect(assertion.id).toBe("cred-1");
-    expect(assertion.rawId).toBe("cred-1");
-    expect(assertion.response.userHandle).toBeNull();
-    expect(assertion.response.signature).toBe(toBase64Url(rawEcdsaToDer(new Uint8Array(64).fill(7))));
-    expect(headers["cookie"]).toBeUndefined();
-    const clientDataBytes = fromBase64Url(assertion.response.clientDataJSON);
-    expect(clientDataBytes).toBeDefined();
-    const clientData = JSON.parse(new TextDecoder().decode(clientDataBytes));
-    expect(clientData).toMatchObject({ type: "webauthn.get", origin: server.url.origin, crossOrigin: false, challenge });
-    expect(await approveNpmSecurityKey({
-      pageUrl,
-      sign: async () => ({ credentialId: "other-key", signature: new Uint8Array(64) }),
-    })).toEqual({ status: "unavailable", reason: "npm asked for a different security key" });
-    expect(posts).toBe(1);
-    expect(await approveNpmSecurityKey({
-      pageUrl,
-      sign: async () => ({ credentialId: "cred-1", signature: new Uint8Array(63).fill(7) }),
-    })).toEqual({ status: "unavailable", reason: "the organization's passkey could not answer npm" });
-    expect(posts).toBe(1);
-    expect(await approveNpmSecurityKey({ pageUrl: `${server.url.origin}/challenge`, sign })).toEqual({
+    expect(await approveNpmSecurityKey({ pageUrl, sign, fetch })).toEqual({ status: "submitted" });
+    expect(posted).toHaveLength(1);
+    for (const { headers, body } of posted) {
+      for (const [name, value] of [["content-type", "application/json"], ["x-requested-with", "XMLHttpRequest"], ["manifest-hash", "manifest-1"], ["x-spiferack", "1"]] as const) {
+        expect(Option.fromNullOr(headers.get(name))).toEqual(Option.some(value));
+      }
+      expect(headers.has("cookie")).toBe(false);
+      expect(JSON.parse(body)).toMatchObject({
+        formName: "webauthn", isTfaEscalation: false, isNewPublishAuthEscalation: true, isNewPasswordResetFlowEscalation: false,
+        didOptForCooldown: false, originalUrl: "/settings", csrftoken: "csrf-1", errorCount: 0,
+      });
+      const { id, rawId, response } = bodyOf(Form, body).webAuthnAssertion;
+      expect([id, rawId]).toEqual(["cred-1", "cred-1"]);
+      expect(response.userHandle).toEqual(Option.none());
+      expect(response.signature).toBe(toBase64Url(rawEcdsaToDer(signed)));
+      expect(JSON.parse(new TextDecoder().decode(bytesOf(response.clientDataJSON)))).toMatchObject({
+        type: "webauthn.get", origin: server.url.origin, crossOrigin: false, challenge: CHALLENGE,
+      });
+    }
+    expect(await approveNpmSecurityKey({ pageUrl, sign: async () => ({ credentialId: "other-key", signature: new Uint8Array(64) }), fetch }))
+      .toEqual({ status: "unavailable", reason: "npm asked for a different security key" });
+    expect(await approveNpmSecurityKey({ pageUrl, sign: async () => ({ credentialId: "cred-1", signature: new Uint8Array(63).fill(7) }), fetch }))
+      .toEqual({ status: "unavailable", reason: "the organization's passkey could not answer npm" });
+    expect(await approveNpmSecurityKey({ pageUrl: `${server.url.origin}/challenge`, sign, fetch })).toEqual({
       status: "unavailable", reason: "npm's security-key page is behind a challenge",
     });
-    expect(posts).toBe(1);
-    expect(await approveNpmSecurityKey({ pageUrl: "https://example.com/login", sign })).toEqual({
+    expect(await approveNpmSecurityKey({ pageUrl: "https://example.com/login", sign, fetch })).toEqual({
       status: "unavailable", reason: "npm's security-key page is not on www.npmjs.com",
     });
+    expect(await approveNpmSecurityKey({ pageUrl: "nowhere", sign, fetch })).toEqual({
+      status: "unavailable", reason: "npm's security-key page is not a URL this connector can answer",
+    });
+    expect(posted).toHaveLength(1);
   } finally {
-    server.stop(true);
+    await server.stop(true);
   }
 });
 
 test("submitOrgPasskey signs through the organization's signer, and refuses when it is absent or failing", async () => {
-  const keyPair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
-  const publicKeySpki = Buffer.from(await crypto.subtle.exportKey("spki", keyPair.publicKey)).toString("base64");
-  const spkiPem = toSpkiPem(publicKeySpki);
-  let passkeyInstalled = true;
-  let sawSignArgs: { key: string; rpId: string; credentialId?: string; byteLength: number } | undefined;
-  let pageGets = 0;
-  let posts = 0;
-  let verifiedSignature = false;
-
-  const pageServer = Bun.serve({
+  const passkey = await makePasskey("cred-1");
+  const forms: Array<string> = [];
+  const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    async fetch(request) {
-      if (request.method === "GET") {
-        pageGets++;
-        return new Response(page(NPM_RP_ID, [{ type: "public-key", id: "cred-1" }]), { headers: { "content-type": "text/html" } });
-      }
-      posts++;
-      const parsed = (await request.json()) as {
-        webAuthnAssertion?: {
-          id?: string;
-          response?: { authenticatorData?: string; clientDataJSON?: string; signature?: string };
-        };
-      };
-      const response = parsed.webAuthnAssertion?.response;
-      const authData = fromBase64Url(response?.authenticatorData ?? "");
-      const clientData = fromBase64Url(response?.clientDataJSON ?? "");
-      const derSig = fromBase64Url(response?.signature ?? "");
-      if (authData === undefined || clientData === undefined || derSig === undefined) return new Response("bad", { status: 400 });
-      expect(derSig[0]).toBe(0x30);
-      const clientHash = new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array(clientData)));
-      const signedBytes = new Uint8Array(authData.length + clientHash.length);
-      signedBytes.set(authData, 0);
-      signedBytes.set(clientHash, authData.length);
-      verifiedSignature = verifySignature("sha256", signedBytes, { key: spkiPem, dsaEncoding: "der" }, derSig);
-      return verifiedSignature ? Response.json({ ok: true }) : new Response("bad signature", { status: 401 });
+    fetch: async (request) => {
+      if (request.method === "GET") return html(page(NPM_RP_ID));
+      const form = await request.text();
+      forms.push(form);
+      return (await passkey.answers(form)) ? json({ ok: true }) : new Response("bad signature", { status: 401 });
     },
   });
-
-  const keysModule = {
-    signPasskeyInternal: actionGeneric({
-      args: { key: v.string(), rpId: v.string(), credentialId: v.optional(v.string()), signedBytes: v.bytes() },
-      returns: v.object({ credentialId: v.string(), publicKeySpki: v.string(), signature: v.bytes() }),
-      handler: async (_ctx, args) => {
-        sawSignArgs = { key: args.key, rpId: args.rpId, credentialId: args.credentialId, byteLength: args.signedBytes.byteLength };
-        if (!passkeyInstalled) throw new Error("No passkey credential matches that relying party for this organization.");
-        if (args.rpId !== NPM_RP_ID) throw new Error("unexpected rpId");
-        const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, keyPair.privateKey, args.signedBytes);
-        return { credentialId: "cred-1", publicKeySpki, signature };
-      },
-    }),
-  };
-
-  const harnessModule = {
-    makeHandle: actionGeneric({
-      args: {},
-      handler: async () => await createFunctionHandle(makeFunctionReference<"action">("keys:signPasskeyInternal")),
-    }),
-    runSubmit: actionGeneric({
-      args: {
-        organization: v.string(),
-        pageUrl: v.string(),
-      },
+  const harness = {
+    submit: actionGeneric({
+      args: { organization: v.string(), pageUrl: v.string() },
       handler: async (ctx, args) => await submitOrgPasskey(ctx, { ...args, maybeCredentialId: Option.none() }),
     }),
   };
-
   const t = convexTest(schema, {
     "/convex/_generated/api.js": async () => ({}),
     "/convex/connection.ts": async () => connection,
     "/convex/passkeyReference.ts": async () => passkeyReference,
-    "/convex/keys.ts": async () => keysModule,
-    "/convex/harness.ts": async () => harnessModule,
+    "/convex/keys.ts": async () => passkey.functions,
+    "/convex/harness.ts": async () => harness,
   });
-
-  const prevRegistry = process.env.NPM_REGISTRY_URL;
+  const own = `${server.url.origin}/auth/cli/1`;
+  const submit = async (pageUrl: string): Promise<unknown> => t.action(makeFunctionReference<"action">("harness:submit"), { organization: "org-1", pageUrl });
+  const mismatch = { submitted: false, reason: "npm's security-key page does not match the configured registry" };
   try {
-    process.env.NPM_REGISTRY_URL = pageServer.url.origin;
-    const pageUrl = `${pageServer.url.origin}/auth/cli/1`;
+    await withEnvironment({ NPM_REGISTRY_URL: server.url.origin }, async () => {
+      // Posts nothing to npm when the organization's server gave no signer.
+      expect(await submit(own)).toEqual({ submitted: false, reason: "the organization's passkey could not answer npm" });
+      expect(forms).toEqual([]);
 
-    // Posts nothing to npm when the organization's server gave no signer.
-    const noHandle = await t.action(makeFunctionReference<"action">("harness:runSubmit"), {
-      organization: "org-1",
-      pageUrl,
-    });
-    expect(noHandle).toEqual({ submitted: false, reason: "the organization's passkey could not answer npm" });
-    expect(posts).toBe(0);
+      // With the organization server's signer.
+      const signer = await t.action(makeFunctionReference<"action", Record<string, never>, string>("keys:handle"), {});
+      await t.mutation(makeFunctionReference<"mutation">("connection:configurePasskeySigner"), { organization: "org-1", signer, key: "npm-connector-key" });
+      expect(await submit(own)).toEqual({ submitted: true, credentialId: "cred-1" });
+      expect(passkey.asked).toEqual([{ key: "npm-connector-key", rpId: NPM_RP_ID, maybeCredentialId: Option.none(), byteLength: 69 }]);
+      expect(forms).toHaveLength(1);
 
-    // Wire the internal org-server signer handle and verify direct in-process ECDSA signing.
-    const handle = await t.action(makeFunctionReference<"action">("harness:makeHandle"), {});
-    await t.mutation(makeFunctionReference<"mutation">("connection:configurePasskeySigner"), { organization: "org-1", signer: handle, key: "npm-connector-key" });
+      // Submitting npm's form proves nothing yet: npm's result endpoint does.
+      expect(await t.run(({ db }) => db.query("passkeyReferences").collect())).toEqual([]);
 
-    const ok = await t.action(makeFunctionReference<"action">("harness:runSubmit"), {
-      organization: "org-1",
-      pageUrl,
-    });
-    expect(ok).toEqual({ submitted: true, credentialId: "cred-1" });
-    expect(sawSignArgs).toEqual({ key: "npm-connector-key", rpId: NPM_RP_ID, credentialId: undefined, byteLength: 69 });
-    expect(posts).toBe(1);
-    expect(verifiedSignature).toBe(true);
+      // Refuses cleanly when the organization's server has no passkey registered for npm.
+      passkey.server.isRegistered = false;
+      expect(await submit(own)).toMatchObject({ submitted: false });
+      passkey.server.isRegistered = true;
 
-    // Submitting npm's form proves nothing yet: npm's result endpoint does.
-    expect(await t.run(({ db }) => db.query("passkeyReferences").collect())).toEqual([]);
-
-    // Refuses cleanly when the org server has no passkey registered for npm.
-    passkeyInstalled = false;
-    const missingPasskey = await t.action(makeFunctionReference<"action">("harness:runSubmit"), {
-      organization: "org-1",
-      pageUrl,
+      // A loopback registry never answers a live www.npmjs.com page, and the live one never a loopback page.
+      expect(await submit("https://www.npmjs.com/auth/cli/1")).toEqual(mismatch);
     });
-    expect(missingPasskey).toMatchObject({ submitted: false });
-    expect(posts).toBe(1);
-
-    // Registry/page mismatch: loopback registry refuses live www.npmjs.com page; live registry refuses loopback page.
-    passkeyInstalled = true;
-    const livePageOnLoopback = await t.action(makeFunctionReference<"action">("harness:runSubmit"), {
-      organization: "org-1",
-      pageUrl: "https://www.npmjs.com/auth/cli/1",
-    });
-    expect(livePageOnLoopback).toEqual({
-      submitted: false,
-      reason: "npm's security-key page does not match the configured registry",
-    });
-
-    delete process.env.NPM_REGISTRY_URL;
-    const loopbackPageOnLive = await t.action(makeFunctionReference<"action">("harness:runSubmit"), {
-      organization: "org-1",
-      pageUrl,
-    });
-    expect(loopbackPageOnLive).toEqual({
-      submitted: false,
-      reason: "npm's security-key page does not match the configured registry",
-    });
-    expect(posts).toBe(1);
+    expect(await submit(own)).toEqual(mismatch);
+    expect(forms).toHaveLength(1);
   } finally {
-    if (prevRegistry === undefined) delete process.env.NPM_REGISTRY_URL;
-    else process.env.NPM_REGISTRY_URL = prevRegistry;
-    pageServer.stop(true);
+    await server.stop(true);
   }
 });
 
 test("derives and validates npm TFA setup deep links and onboarding instructions", () => {
-  expect(isNpmAccountName("acme-bot")).toBe(true);
-  expect(isNpmAccountName("Alex_1.2-test")).toBe(true);
-  expect(isNpmAccountName("a")).toBe(true);
-  expect(npmTfaSetupUrl("acme-bot")).toBe("https://www.npmjs.com/settings/acme-bot/tfa");
-  expect(npmTfaSetupUrl("Alex_1.2-test")).toBe("https://www.npmjs.com/settings/Alex_1.2-test/tfa");
+  for (const account of ["acme-bot", "Acme_1.2-test", "a"]) {
+    expect(isNpmAccountName(account)).toBe(true);
+    expect(npmTfaSettingsUrl(account)).toEqual(Option.some(`https://www.npmjs.com/settings/${account}/tfa`));
+  }
   expect(npmPasskeySetupInstructions("jive-sh")).toBe("Click Add Security Key and choose Jive (jive-sh)");
-  expect(npmPasskeySetup({ account: "acme-bot", organization: "jive-sh" })).toEqual({
+  expect(npmPasskeySetupOf({ account: "acme-bot", organization: "jive-sh" })).toEqual(Option.some({
     rpId: NPM_RP_ID,
     account: "acme-bot",
     tfaSetupUrl: "https://www.npmjs.com/settings/acme-bot/tfa",
     instructions: "Click Add Security Key and choose Jive (jive-sh)",
-  });
+  }));
 
   for (const invalid of ["", ".", "..", ".hidden", "-dash", "_under", "@acme", "a/b", "a?x=1", "a#frag", "a%2fb", "a b", "../admin", "a".repeat(201)]) {
     expect(isNpmAccountName(invalid)).toBe(false);
-    expect(npmTfaSetupUrl(invalid)).toBeNull();
-    expect(npmPasskeySetup({ account: invalid, organization: "jive-sh" })).toBeNull();
+    expect(npmTfaSettingsUrl(invalid)).toEqual(Option.none());
+    expect(npmPasskeySetupOf({ account: invalid, organization: "jive-sh" })).toEqual(Option.none());
   }
-  for (const invalidOrg of ["", "   ", "org\nline", "a".repeat(201)]) {
-    expect(npmPasskeySetup({ account: "acme-bot", organization: invalidOrg })).toBeNull();
+  for (const invalid of ["", "   ", "org\nline", "a".repeat(201)]) {
+    expect(npmPasskeySetupOf({ account: "acme-bot", organization: invalid })).toEqual(Option.none());
   }
-
 });
 
-test("rawEcdsaToDer handles high-bit padding, leading-zero stripping, invalid lengths, and verifies with Node DER crypto", async () => {
-  // Both r and s have high bit >= 0x80 -> each requires a 0x00 prefix (33 bytes each, 72 bytes total).
-  const highBitRaw = new Uint8Array(64);
-  highBitRaw[0] = 0x80;
-  highBitRaw[31] = 0x01;
-  highBitRaw[32] = 0xff;
-  highBitRaw[63] = 0x02;
-  const highBitDer = rawEcdsaToDer(highBitRaw);
-  expect(highBitDer.byteLength).toBe(72);
-  expect(highBitDer[0]).toBe(0x30);
-  expect(highBitDer[1]).toBe(70);
-  expect(highBitDer[2]).toBe(0x02);
-  expect(highBitDer[3]).toBe(33);
-  expect(highBitDer[4]).toBe(0x00);
-  expect(highBitDer[5]).toBe(0x80);
-  expect(highBitDer[37]).toBe(0x02);
-  expect(highBitDer[38]).toBe(33);
-  expect(highBitDer[39]).toBe(0x00);
-  expect(highBitDer[40]).toBe(0xff);
-
-  // Leading zeros stripped: r has leading zeros before < 0x80; s has multiple leading zeros before >= 0x80 (keeps one 0x00).
-  const zeroLeadRaw = new Uint8Array(64);
-  zeroLeadRaw[29] = 0x7f;
-  zeroLeadRaw[30] = 0x10;
-  zeroLeadRaw[31] = 0x20;
-  zeroLeadRaw[62] = 0x80;
-  zeroLeadRaw[63] = 0x05;
-  expect([...rawEcdsaToDer(zeroLeadRaw)]).toEqual([
-    0x30, 0x0a,
-    0x02, 0x03, 0x7f, 0x10, 0x20,
-    0x02, 0x03, 0x00, 0x80, 0x05,
-  ]);
-
-  // All-zero components encode canonically as single 0x00 bytes.
-  expect([...rawEcdsaToDer(new Uint8Array(64))]).toEqual([
-    0x30, 0x06,
-    0x02, 0x01, 0x00,
-    0x02, 0x01, 0x00,
-  ]);
-
-  // Rejects non-64-byte inputs (including pre-encoded DER lengths).
-  for (const length of [0, 32, 63, 65, 70, 72]) {
-    const bad = new Uint8Array(length);
-    if (length > 0) bad[0] = 0x30;
-    expect(() => rawEcdsaToDer(bad)).toThrow("Expected 64-byte raw P-256 ECDSA signature");
+test("base64url gives back the bytes it was made of, and none for anything else", () => {
+  for (const length of [1, 2, 3, 4, 255]) {
+    const bytes = Uint8Array.from({ length }, (_, index) => 255 - index);
+    expect(bytesOfBase64Url(toBase64Url(bytes))).toEqual(Option.some(bytes));
   }
-
-  // Real WebCrypto P-256 signatures verify under Node's standard DER ECDSA verifier.
-  const keyPair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
-  const spkiPem = toSpkiPem(Buffer.from(await crypto.subtle.exportKey("spki", keyPair.publicKey)).toString("base64"));
-  let sawHighBit = false;
-  let sawLowBit = false;
-  for (let i = 0; i < 24; i++) {
-    const payload = new TextEncoder().encode(`webauthn-payload-${i}`);
-    const raw = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, keyPair.privateKey, payload));
-    if (raw[0]! >= 0x80 || raw[32]! >= 0x80) sawHighBit = true;
-    if (raw[0]! < 0x80 || raw[32]! < 0x80) sawLowBit = true;
-    const der = rawEcdsaToDer(raw);
-    expect(der[0]).toBe(0x30);
-    expect(verifySignature("sha256", payload, { key: spkiPem, dsaEncoding: "der" }, der)).toBe(true);
-  }
-  expect(sawHighBit).toBe(true);
-  expect(sawLowBit).toBe(true);
+  for (const text of ["", "a", "ab=", "a+b", "a b", "A".repeat(4097)]) expect(bytesOfBase64Url(text)).toEqual(Option.none());
 });
 
-test("forwards multiple Set-Cookie headers from GET to same-origin POST, handles fallback header parsing, and never forwards cross-origin", async () => {
-  const seenCookies: Array<string | null> = [];
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    fetch(request) {
-      if (request.method === "GET") {
-        const headers = new Headers({ "content-type": "text/html" });
-        headers.append("set-cookie", "_cs=csrf-cookie-1; Path=/; HttpOnly; Secure; SameSite=Lax");
-        headers.append("set-cookie", "spiferack=sess-2; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT");
-        headers.append("set-cookie", "token=abc==; Path=/");
-        return new Response(page(), { headers });
-      }
-      seenCookies.push(request.headers.get("cookie"));
-      return Response.json({ ok: true });
-    },
+describe("rawEcdsaToDer", () => {
+  /** A raw signature of these last bytes of r and s, zeros in front. */
+  const raw = (r: ReadonlyArray<number>, s: ReadonlyArray<number>) =>
+    Uint8Array.from([...new Array<number>(32 - r.length).fill(0), ...r, ...new Array<number>(32 - s.length).fill(0), ...s]);
+
+  test("puts a zero in front of a high first byte, and drops leading zeros", () => {
+    const r = [0x80, ...new Array<number>(30).fill(0), 0x01];
+    const s = [0xff, ...new Array<number>(30).fill(0), 0x02];
+    expect([...rawEcdsaToDer(raw(r, s))]).toEqual([0x30, 70, 0x02, 33, 0x00, ...r, 0x02, 33, 0x00, ...s]);
+    expect([...rawEcdsaToDer(raw([0x7f, 0x10, 0x20], [0x80, 0x05]))]).toEqual([0x30, 0x0a, 0x02, 0x03, 0x7f, 0x10, 0x20, 0x02, 0x03, 0x00, 0x80, 0x05]);
+    // Zero is a single 0x00 byte.
+    expect([...rawEcdsaToDer(raw([], []))]).toEqual([0x30, 0x06, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00]);
   });
+
+  test("refuses anything but 64 bytes, a DER signature among them", () => {
+    for (const length of [0, 32, 63, 65, 70, 72]) expect(() => rawEcdsaToDer(new Uint8Array(length).fill(0x30))).toThrow("Expected 64-byte raw P-256 ECDSA signature");
+  });
+
+  test("makes signatures Node's DER verifier accepts, with and without the zero in front", async () => {
+    const passkey = await makePasskey("cred-1");
+    const lengths = new Set<number>();
+    for (let index = 0; index < 24; index += 1) {
+      const payload = new TextEncoder().encode(`webauthn-payload-${index}`);
+      const der = rawEcdsaToDer(await passkey.sign(payload));
+      lengths.add(der.length);
+      expect(passkey.verifies(payload, der)).toBe(true);
+    }
+    expect(lengths.size).toBeGreaterThan(1);
+  });
+});
+
+describe("the page's cookies", () => {
   const sign = async () => ({ credentialId: "cred-1", signature: new Uint8Array(64).fill(9) });
-  try {
-    expect(await approveNpmSecurityKey({ pageUrl: `${server.url.origin}/auth/cli/1`, sign })).toEqual({ status: "submitted" });
-    expect(seenCookies).toEqual(["_cs=csrf-cookie-1; spiferack=sess-2; token=abc=="]);
-  } finally {
-    server.stop(true);
-  }
+  const withCookies = (text: string, cookies: ReadonlyArray<string>) => {
+    const answer = html(text);
+    for (const cookie of cookies) answer.headers.append("set-cookie", cookie);
+    return answer;
+  };
+  /** npm's site, answered by the test: its page, and a form that keeps the cookies it was posted. */
+  const site = (served: () => Response) => {
+    const cookies: Array<Option.Option<string>> = [];
+    const send = npmSite(served, (form) => {
+      cookies.push(headerOf(form, "cookie"));
+      return json({ ok: true });
+    });
+    return { cookies, send };
+  };
+  const pageUrl = "https://www.npmjs.com/auth/cli/1";
 
-  // Fallback path when a mock Response.headers lacks getSetCookie().
-  let fallbackCookieHeader: string | undefined;
-  let fallbackPosts = 0;
-  const mockFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
-    if (init?.method !== "POST") {
-      return {
-        ok: true,
-        status: 200,
-        headers: {
-          has: () => false,
-          get: (name: string) =>
-            name.toLowerCase() === "set-cookie"
-              ? "_cs=csrf-fallback; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT, sid=sess-fallback; HttpOnly"
-              : null,
-        },
-        text: async () => page(NPM_RP_ID),
-      } as unknown as Response;
-    }
-    fallbackPosts++;
-    fallbackCookieHeader = (init.headers as Record<string, string>).cookie;
-    return new Response(JSON.stringify({ ok: true }), { status: 200 });
-  }) as unknown as typeof fetch;
-
-  expect(await approveNpmSecurityKey({ pageUrl: "https://www.npmjs.com/auth/cli/1", sign, fetch: mockFetch })).toEqual({ status: "submitted" });
-  expect(fallbackPosts).toBe(1);
-  expect(fallbackCookieHeader).toBe("_cs=csrf-fallback; sid=sess-fallback");
-
-  // Cross-origin action is refused and never receives forwarded cookies.
-  let crossOriginPosts = 0;
-  const crossOriginHtml = page(NPM_RP_ID).replace("/login/security-key", "https://evil.example/login/security-key");
-  const crossOriginFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
-    if (init?.method === "POST") {
-      crossOriginPosts++;
-      return Response.json({ ok: true });
-    }
-    const headers = new Headers({ "content-type": "text/html" });
-    headers.append("set-cookie", "_cs=secret-cookie; Path=/; HttpOnly");
-    return new Response(crossOriginHtml, { headers });
-  }) as unknown as typeof fetch;
-
-  expect(await approveNpmSecurityKey({ pageUrl: "https://www.npmjs.com/auth/cli/1", sign, fetch: crossOriginFetch })).toEqual({
-    status: "unavailable",
-    reason: "npm's security-key form posts somewhere other than its page",
+  test("go back with the form, each by its name and value alone", async () => {
+    const { cookies, send } = site(() => withCookies(page(NPM_RP_ID), [
+      "_cs=csrf-cookie-1; Path=/; HttpOnly; Secure; SameSite=Lax", "spiferack=sess-2; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT", "token=abc==; Path=/",
+    ]));
+    expect(await approveNpmSecurityKey({ pageUrl, sign, fetch: send })).toEqual({ status: "submitted" });
+    expect(cookies).toEqual([Option.some("_cs=csrf-cookie-1; spiferack=sess-2; token=abc==")]);
   });
-  expect(crossOriginPosts).toBe(0);
+
+  test("are read from one header in a runtime that can't list them", async () => {
+    const { cookies, send } = site(() => {
+      const answer = html(page(NPM_RP_ID));
+      answer.headers.append("set-cookie", "_cs=csrf-fallback; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT, sid=sess-fallback; HttpOnly");
+      Object.defineProperty(answer.headers, "getSetCookie", { value: "not a function" });
+      return answer;
+    });
+    expect(await approveNpmSecurityKey({ pageUrl, sign, fetch: send })).toEqual({ status: "submitted" });
+    expect(cookies).toEqual([Option.some("_cs=csrf-fallback; sid=sess-fallback")]);
+  });
+
+  test("never go to another site, whose form isn't answered", async () => {
+    const { cookies, send } = site(() => withCookies(page(NPM_RP_ID).replace("/login/security-key", "https://evil.example/login/security-key"), ["_cs=secret-cookie; Path=/; HttpOnly"]));
+    expect(await approveNpmSecurityKey({ pageUrl, sign, fetch: send })).toEqual({ status: "unavailable", reason: "npm's security-key form posts somewhere other than its page" });
+    expect(cookies).toEqual([]);
+  });
 });

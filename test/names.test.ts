@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
-import { Effect, pipe } from "effect";
+import { Effect, Option, pipe } from "effect";
 import { npmRegistryLayer } from "../src/component/npm/impl";
-import { NpmRegistry, type INpmRegistry } from "../src/component/npm/interface";
-import { isOrganizationName, isPackageName } from "../src/component/npm/names";
+import { NpmRegistry, type INpmRegistry, type RegistryRequestFailed } from "../src/component/npm/interface";
+import { isOrganizationName, isPackageName, repositoryNameOf } from "../src/component/npm/names";
 
 /**
  * The npm client on its own, with none of the checks in front of it: no name npm gives no package reaches a URL. The
@@ -10,39 +10,39 @@ import { isOrganizationName, isPackageName } from "../src/component/npm/names";
  */
 
 const requests: Array<string> = [];
-let server: ReturnType<typeof Bun.serve>;
+const serve = () => Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => {
+  requests.push(`${request.method} ${new URL(request.url).pathname}`);
+  return new Response("no", { status: 500 });
+} });
+let server: ReturnType<typeof serve>;
 
-beforeAll(() => {
-  server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => {
-    requests.push(`${request.method} ${new URL(request.url).pathname}`);
-    return new Response("no", { status: 500 });
-  } });
-});
+beforeAll(() => { server = serve(); });
 afterAll(async () => { await server.stop(true); });
 beforeEach(() => { requests.length = 0; });
 
-const account = { token: "npm-token" };
+const acting = { account: { token: "npm-token" }, maybeOtp: Option.none() };
 const claims = { provider: "github" as const, repository: { owner: "acme", name: "docs" }, workflowFile: "pipeline.yml", environment: "latest" };
 
+type Call = (npm: INpmRegistry, packageName: string) => Effect.fn.Return<unknown, RegistryRequestFailed>;
 /** Every call of the client that puts a package's name in a URL. */
-const calls: ReadonlyArray<{ readonly name: string; readonly call: (npm: INpmRegistry, packageName: string) => Generator<any, any, any> }> = [
-  { name: "unpublish", call: (npm, packageName) => npm.unpublish({ packageName, account }) },
+const calls: ReadonlyArray<{ readonly name: string; readonly call: Call }> = [
+  { name: "unpublish", call: (npm, packageName) => npm.unpublish({ packageName, ...acting }) },
   { name: "maintainers", call: (npm, packageName) => npm.maintainers(packageName) },
-  { name: "publishPlaceholder", call: (npm, packageName) => npm.publishPlaceholder({ packageName, account, access: "public", version: "0.0.0", description: "" }) },
-  { name: "listTrustedPublishers", call: (npm, packageName) => npm.listTrustedPublishers({ packageName, account }) },
-  { name: "addTrustedPublisher", call: (npm, packageName) => npm.addTrustedPublisher({ packageName, account, claims }) },
-  { name: "removeTrustedPublisher", call: (npm, packageName) => npm.removeTrustedPublisher({ packageName, account, id: "trust-1" }) },
+  { name: "publishPlaceholder", call: (npm, packageName) => npm.publishPlaceholder({ packageName, ...acting, access: "public", version: "0.0.0", description: "" }) },
+  { name: "listTrustedPublishers", call: (npm, packageName) => npm.listTrustedPublishers({ packageName, ...acting }) },
+  { name: "addTrustedPublisher", call: (npm, packageName) => npm.addTrustedPublisher({ packageName, ...acting, claims }) },
+  { name: "removeTrustedPublisher", call: (npm, packageName) => npm.removeTrustedPublisher({ packageName, ...acting, id: "trust-1" }) },
   { name: "exchangeIdToken", call: (npm, packageName) => npm.exchangeIdToken({ packageName, idToken: "id-token" }) },
-  { name: "access", call: (npm, packageName) => npm.access({ packageName, account }) },
-  { name: "setAccess", call: (npm, packageName) => npm.setAccess({ packageName, account, access: "public" }) },
+  { name: "access", call: (npm, packageName) => npm.access({ packageName, ...acting }) },
+  { name: "setAccess", call: (npm, packageName) => npm.setAccess({ packageName, ...acting, access: "public" }) },
 ];
 
-const run = (call: (npm: INpmRegistry, packageName: string) => Generator<any, any, any>, packageName: string) =>
+const run = (call: Call, packageName: string) =>
   Effect.runPromise(pipe(
     Effect.gen(function* () { yield* call(yield* NpmRegistry, packageName); }),
-    Effect.provide(npmRegistryLayer(`http://127.0.0.1:${server.port}`)),
-    Effect.match({ onFailure: (error: any) => String(error.message), onSuccess: () => "succeeded" }),
-  ) as Effect.Effect<string>);
+    Effect.provide(npmRegistryLayer(server.url.origin)),
+    Effect.match({ onFailure: ({ message }) => message, onSuccess: () => "succeeded" }),
+  ));
 
 const NAMES_OF_ANOTHER = [
   "@acme/x/../@acme%2fsite", "@acme/x/%2e%2e/@acme%2fsite", "@acme/x\\..\\@acme%2fsite", "@acme%2fsite", "@acme\\site",
@@ -59,13 +59,18 @@ test.each([...calls])("$name reaches the package's own URL", async ({ call }) =>
     requests.length = 0;
     await run(call, name);
     expect(requests).toHaveLength(1);
-    expect(requests[0]!.split("/")).toContain(segment);
+    expect(requests.flatMap((request) => request.split("/"))).toContain(segment);
   }
 });
 
 test("a package's name is one npm gives a new package", () => {
   for (const name of ["site", "@acme/site", "@acme.dance/jive-test-package", "jive-abstract-connector"]) expect(isPackageName(name)).toBe(true);
   for (const name of NAMES_OF_ANOTHER) expect(isPackageName(name)).toBe(false);
+});
+
+test("a GitHub repository is an owner and a name, and nothing more", () => {
+  expect(repositoryNameOf("acme/site")).toEqual(Option.some({ owner: "acme", name: "site" }));
+  for (const text of ["", "acme", "/site", "acme/", "/", "acme/site/x"]) expect(repositoryNameOf(text)).toEqual(Option.none());
 });
 
 test("an organization's name is no path", () => {

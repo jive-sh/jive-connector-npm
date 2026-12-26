@@ -2,7 +2,8 @@ import { Effect, Option } from "effect";
 import { recordSetupStep, signWithOrganizationPasskey } from "jive-abstract-connector";
 import { approveNpmSecurityKey, NPM_RP_ID } from "../../npmSecurityKey";
 import { internal } from "../_generated/api";
-import { env, type ActionCtx } from "../_generated/server";
+import type { ActionCtx } from "../_generated/server";
+import { npmRegistryUrl } from "./registryUrl";
 
 /**
  * Answers npm's security-key page with the organization's passkey. The organization's server signs, for npm's site
@@ -33,15 +34,10 @@ const isLoopbackHost = (hostname: string): boolean =>
  * Keeps live deployments strictly on `https://www.npmjs.com` (never loopback) and keeps loopback test registries
  * strictly on loopback security-key pages (never hitting live `www.npmjs.com`).
  */
-const pageMatchesRegistry = (pageUrl: string, registryUrl: string | undefined): boolean => {
-  let page: URL;
-  let registry: URL;
-  try {
-    page = new URL(pageUrl);
-    registry = new URL(registryUrl ?? "https://registry.npmjs.org");
-  } catch {
-    return false;
-  }
+const pageMatchesRegistry = (pageUrl: string, registryUrl: string): boolean => {
+  if (!URL.canParse(pageUrl) || !URL.canParse(registryUrl)) return false;
+  const page = new URL(pageUrl);
+  const registry = new URL(registryUrl);
   if (page.username !== "" || page.password !== "" || page.hash !== "") return false;
   if (isLoopbackHost(registry.hostname)) {
     return page.protocol === "http:" && (page.hostname === "127.0.0.1" || page.hostname === "localhost");
@@ -58,15 +54,16 @@ const toArrayBuffer = (bytes: Uint8Array): ArrayBuffer => {
 /** Signs npm's security-key ceremony with the organization's passkey and submits the assertion to npm's page. */
 export const submitOrgPasskey = async (ctx: PasskeyActionCtx, input: SubmitOrgPasskeyInput): Promise<SubmitOrgPasskeyResult> => {
   const { organization, pageUrl } = input;
-  if (!pageMatchesRegistry(pageUrl, env.NPM_REGISTRY_URL)) {
+  if (!pageMatchesRegistry(pageUrl, npmRegistryUrl())) {
     return { submitted: false, reason: "npm's security-key page does not match the configured registry" };
   }
-  const known = await ctx.runQuery(internal.passkeyReference.forOrganization, { organization });
-  const maybeCredentialId = Option.orElse(input.maybeCredentialId, () => Option.fromNullOr(known));
+  const maybeKnown = Option.fromNullishOr(await ctx.runQuery(internal.passkeyReference.forOrganization, { organization }));
+  const maybeCredentialId = Option.orElse(input.maybeCredentialId, () => maybeKnown);
 
   let maybeSigned = Option.none<string>();
   const result = await approveNpmSecurityKey({
     pageUrl,
+    fetch,
     sign: async (signedBytes) => {
       const { credentialId, signature } = await Effect.runPromise(signWithOrganizationPasskey(ctx, {
         organization, rpId: NPM_RP_ID, maybeCredentialId, signedBytes: toArrayBuffer(signedBytes),

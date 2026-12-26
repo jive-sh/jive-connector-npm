@@ -1,3 +1,5 @@
+import { Array as Arr, Option, Record, Schema, pipe } from "effect";
+
 /**
  * npm's own security-key page (`auth/webauthn-login` in the www.npmjs.com client) posts this assertion. The connector
  * builds it and asks the installing organization server to sign it. It never holds the organization's private key.
@@ -21,16 +23,14 @@ export const isNpmAccountName = (account: string): boolean =>
 
 /**
  * Derives the validated npm TFA / security-key settings URL (`https://www.npmjs.com/settings/<account>/tfa`)
- * for a connected npm account. Returns `null` when `account` is not a valid npm username.
+ * for a connected npm account, or none when `account` is not a valid npm username.
  */
-export const npmTfaSetupUrl = (account: string): string | null => {
-  if (!isNpmAccountName(account)) return null;
+export const npmTfaSettingsUrl = (account: string): Option.Option<string> => {
+  if (!isNpmAccountName(account)) return Option.none();
   const encoded = encodeURIComponent(account);
   const url = new URL(`https://${NPM_RP_ID}/settings/${encoded}/tfa`);
-  if (url.origin !== `https://${NPM_RP_ID}` || url.pathname !== `/settings/${encoded}/tfa` || url.search !== "" || url.hash !== "") {
-    return null;
-  }
-  return url.href;
+  const isSettingsPage = url.origin === `https://${NPM_RP_ID}` && url.pathname === `/settings/${encoded}/tfa` && url.search === "" && url.hash === "";
+  return isSettingsPage ? Option.some(url.href) : Option.none();
 };
 
 /** Clear v1 onboarding instructions for registering the organization passkey via Jive's native OS Passkey Provider. */
@@ -46,19 +46,17 @@ export interface NpmPasskeySetup {
 
 /**
  * Deep-link metadata for the v1 connect flow: links straight to npm's TFA page for `account` with instructions
- * naming `organization`. Returns `null` when `account` or `organization` is invalid.
+ * naming `organization`, or none when `account` or `organization` is invalid.
  */
-export const npmPasskeySetup = (input: { readonly account: string; readonly organization: string }): NpmPasskeySetup | null => {
+export const npmPasskeySetupOf = (input: { readonly account: string; readonly organization: string }): Option.Option<NpmPasskeySetup> => {
   const organization = input.organization.trim();
-  if (organization.length === 0 || organization.length > 200 || /[\r\n]/.test(organization)) return null;
-  const tfaSetupUrl = npmTfaSetupUrl(input.account);
-  if (tfaSetupUrl === null) return null;
-  return {
+  if (organization.length === 0 || organization.length > 200 || /[\r\n]/.test(organization)) return Option.none();
+  return Option.map(npmTfaSettingsUrl(input.account), (tfaSetupUrl) => ({
     rpId: NPM_RP_ID,
     account: input.account,
     tfaSetupUrl,
     instructions: npmPasskeySetupInstructions(organization),
-  };
+  }));
 };
 
 export interface NpmSecurityKeySign {
@@ -72,18 +70,42 @@ export type NpmSecurityKeySigner = (signedBytes: Uint8Array) => Promise<NpmSecur
 
 export type NpmSecurityKeyResult = { readonly status: "submitted" } | { readonly status: "unavailable"; readonly reason: string };
 
-interface PageContext {
+/** What the page may lack, or have as something this doesn't read. */
+const Lenient = Schema.OptionFromOptionalKey(Schema.Unknown);
+const textOf = (longest: number) => Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(longest));
+
+/** The parts of the page's `window.__context__` this answers with. */
+const PageContext = Schema.fromJsonString(Schema.Struct({
+  headerName: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9-]{1,64}$/)),
+  hash: Schema.String.check(Schema.isPattern(/^[^\r\n]{1,200}$/)),
+  context: Schema.Struct({
+    publicKeyCredentialRequestOptions: Schema.Struct({
+      challenge: Schema.String,
+      rpId: Lenient,
+      allowCredentials: Schema.OptionFromOptionalKey(Schema.Array(Schema.Struct({ id: Schema.String }))),
+    }),
+    csrftoken: textOf(500),
+    action: textOf(2000),
+    originalUrl: Lenient,
+    isTfaEscalation: Lenient,
+    isNewPublishAuthEscalation: Lenient,
+    isNewPasswordResetFlowEscalation: Lenient,
+  }),
+}));
+
+interface Ceremony {
   readonly headerName: string;
   readonly hash: string;
   readonly challenge: Uint8Array;
-  readonly rpId: string;
-  readonly allowCredentials: ReadonlyArray<string> | undefined;
+  /** None when the page names none, and its own host is the one. */
+  readonly maybeRpId: Option.Option<string>;
+  /** The keys npm accepts, or none when it names none and any will do. */
+  readonly maybeAllowed: Option.Option<ReadonlyArray<string>>;
   readonly action: string;
   readonly csrftoken: string;
-  readonly originalUrl: string | undefined;
-  readonly isTfaEscalation: boolean | undefined;
-  readonly isNewPublishAuthEscalation: boolean | undefined;
-  readonly isNewPasswordResetFlowEscalation: boolean | undefined;
+  readonly maybeOriginalUrl: Option.Option<string>;
+  /** The page's flags that are set to true or false, which its form sends back. */
+  readonly flags: Readonly<Record<string, boolean>>;
 }
 
 const unavailable = (reason: string): NpmSecurityKeyResult => ({ status: "unavailable", reason });
@@ -108,18 +130,11 @@ const sha256 = async (bytes: Uint8Array): Promise<Uint8Array<ArrayBuffer>> => {
 };
 
 const encodeDerInteger = (bytes: Uint8Array): Uint8Array => {
-  let start = 0;
-  while (start < bytes.length - 1 && bytes[start] === 0) start++;
-  const needsZeroPad = (bytes[start]! & 0x80) !== 0;
-  const trimmedLength = bytes.length - start;
-  const contentLength = trimmedLength + (needsZeroPad ? 1 : 0);
-  const out = new Uint8Array(2 + contentLength);
-  out[0] = 0x02;
-  out[1] = contentLength;
-  let offset = 2;
-  if (needsZeroPad) out[offset++] = 0x00;
-  out.set(bytes.subarray(start), offset);
-  return out;
+  const firstSet = bytes.findIndex((byte) => byte !== 0);
+  // Zero is one byte. A first byte of 0x80 or more would read as a negative number, so a zero goes in front.
+  const trimmed = bytes.subarray(firstSet === -1 ? bytes.length - 1 : firstSet);
+  const content = Option.exists(Arr.head([...trimmed]), (first) => first >= 0x80) ? [0x00, ...trimmed] : [...trimmed];
+  return Uint8Array.from([0x02, content.length, ...content]);
 };
 
 /**
@@ -143,14 +158,11 @@ export const rawEcdsaToDer = (raw: Uint8Array): Uint8Array => {
 const splitSetCookieHeader = (header: string): ReadonlyArray<string> =>
   header.split(/,(?=\s*[^=;\s,]+=)/);
 
-const extractCookieHeader = (headers: Headers): string | undefined => {
+const extractCookieHeader = (headers: Headers): Option.Option<string> => {
   const raw =
     typeof headers.getSetCookie === "function"
       ? headers.getSetCookie()
-      : (() => {
-          const combined = headers.get("set-cookie");
-          return combined === null ? [] : splitSetCookieHeader(combined);
-        })();
+      : Option.match(Option.fromNullOr(headers.get("set-cookie")), { onNone: () => [], onSome: splitSetCookieHeader });
   const cookies = new Map<string, string>();
   for (const entry of raw) {
     const semi = entry.indexOf(";");
@@ -159,8 +171,7 @@ const extractCookieHeader = (headers: Headers): string | undefined => {
     if (eq <= 0 || /[\r\n]/.test(pair)) continue;
     cookies.set(pair.slice(0, eq).trim(), pair);
   }
-  if (cookies.size === 0) return undefined;
-  return [...cookies.values()].join("; ");
+  return cookies.size === 0 ? Option.none() : Option.some([...cookies.values()].join("; "));
 };
 
 export const toBase64Url = (bytes: Uint8Array): string => {
@@ -169,17 +180,12 @@ export const toBase64Url = (bytes: Uint8Array): string => {
   return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
 };
 
-export const fromBase64Url = (value: string): Uint8Array | undefined => {
-  if (!/^[A-Za-z0-9_-]+$/.test(value) || value.length > 4096) return undefined;
-  try {
-    const base64 = value.replaceAll("-", "+").replaceAll("_", "/");
-    const binary = atob(base64 + "=".repeat((4 - (base64.length % 4)) % 4));
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    return bytes;
-  } catch {
-    return undefined;
-  }
+/** The bytes, or none when the text is no base64url or is longer than anything npm's page holds. */
+export const bytesOfBase64Url = (value: string): Option.Option<Uint8Array> => {
+  if (!/^[A-Za-z0-9_-]+$/.test(value) || value.length > 4096) return Option.none();
+  const base64 = value.replaceAll("-", "+").replaceAll("_", "/");
+  const maybeBinary = Option.liftThrowable(atob)(base64 + "=".repeat((4 - (base64.length % 4)) % 4));
+  return Option.map(maybeBinary, (binary) => Uint8Array.from(binary, (character) => character.charCodeAt(0)));
 };
 
 /** A page this connector may answer: npm's site, or a loopback fixture. */
@@ -189,13 +195,14 @@ const allowedPage = (url: URL): boolean => {
   return url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost");
 };
 
-const jsonObjectAt = (source: string, start: number): string | undefined => {
-  if (source[start] !== "{") return undefined;
+/** The text of the object that starts at `start`, or none when none does or it never ends. */
+const jsonObjectAt = (source: string, start: number): Option.Option<string> => {
+  if (source.charAt(start) !== "{") return Option.none();
   let depth = 0;
   let mode: "code" | "string" = "code";
   let quote = "";
   for (let i = start; i < source.length; i++) {
-    const char = source[i]!;
+    const char = source.charAt(i);
     if (mode === "string") {
       if (char === "\\") {
         i++;
@@ -212,72 +219,63 @@ const jsonObjectAt = (source: string, start: number): string | undefined => {
     if (char === "{") depth++;
     else if (char === "}") {
       depth--;
-      if (depth === 0) return source.slice(start, i + 1);
+      if (depth === 0) return Option.some(source.slice(start, i + 1));
     }
   }
-  return undefined;
+  return Option.none();
 };
 
-const readContext = (html: string): PageContext | undefined => {
+/** The object npm's page gives its own script, or none when the page has none where it always is. */
+const contextIn = (html: string): Option.Option<string> => {
   const marker = html.indexOf("window.__context__");
-  if (marker < 0) return undefined;
+  if (marker < 0) return Option.none();
   const equals = html.indexOf("=", marker + "window.__context__".length);
-  if (equals < 0 || equals - marker > 40) return undefined;
+  if (equals < 0 || equals - marker > 40) return Option.none();
   let cursor = equals + 1;
-  while (html[cursor] === " " || html[cursor] === "\n" || html[cursor] === "\r" || html[cursor] === "\t") cursor++;
-  const literal = jsonObjectAt(html, cursor);
-  if (literal === undefined) return undefined;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(literal);
-  } catch {
-    return undefined;
-  }
-  if (parsed === null || typeof parsed !== "object") return undefined;
-  const root = parsed as Record<string, unknown>;
-  const headerName = root.headerName;
-  const hash = root.hash;
-  const props = root.context;
-  if (typeof headerName !== "string" || !/^[A-Za-z0-9-]{1,64}$/.test(headerName)) return undefined;
-  if (typeof hash !== "string" || hash.length < 1 || hash.length > 200 || /[\r\n]/.test(hash)) return undefined;
-  if (props === null || typeof props !== "object") return undefined;
-  const context = props as Record<string, unknown>;
-  const options = context.publicKeyCredentialRequestOptions;
-  if (options === null || typeof options !== "object") return undefined;
-  const request = options as Record<string, unknown>;
-  if (typeof request.challenge !== "string") return undefined;
-  const challenge = fromBase64Url(request.challenge);
-  if (challenge === undefined || challenge.length < 16 || challenge.length > 128) return undefined;
-  if (typeof context.csrftoken !== "string" || context.csrftoken.length < 1 || context.csrftoken.length > 500) return undefined;
-  if (typeof context.action !== "string" || context.action.length < 1 || context.action.length > 2000) return undefined;
-  const rpId = typeof request.rpId === "string" && request.rpId.length > 0 && request.rpId.length <= 200 ? request.rpId : undefined;
-  let allowCredentials: string[] | undefined;
-  if (request.allowCredentials !== undefined) {
-    if (!Array.isArray(request.allowCredentials)) return undefined;
-    allowCredentials = [];
-    for (const entry of request.allowCredentials) {
-      if (entry === null || typeof entry !== "object" || typeof (entry as { id?: unknown }).id !== "string") return undefined;
-      allowCredentials.push((entry as { id: string }).id);
-    }
-  }
-  const flag = (name: string): boolean | undefined => {
-    const value = context[name];
-    return typeof value === "boolean" ? value : undefined;
-  };
-  return {
-    headerName,
-    hash,
-    challenge,
-    rpId: rpId ?? "",
-    allowCredentials,
-    action: context.action,
-    csrftoken: context.csrftoken,
-    originalUrl: typeof context.originalUrl === "string" && context.originalUrl.length <= 2000 ? context.originalUrl : undefined,
-    isTfaEscalation: flag("isTfaEscalation"),
-    isNewPublishAuthEscalation: flag("isNewPublishAuthEscalation"),
-    isNewPasswordResetFlowEscalation: flag("isNewPasswordResetFlowEscalation"),
-  };
+  while (cursor < html.length && " \n\r\t".includes(html.charAt(cursor))) cursor++;
+  return jsonObjectAt(html, cursor);
 };
+
+const isBoolean = (value: unknown): value is boolean => typeof value === "boolean";
+
+/** What the page asks a security key for, or none when any of it is missing or isn't what npm's page holds. */
+const ceremonyIn = (html: string): Option.Option<Ceremony> => pipe(
+  contextIn(html),
+  Option.flatMap(Schema.decodeUnknownOption(PageContext)),
+  Option.flatMap(({ headerName, hash, context }) => {
+    const { publicKeyCredentialRequestOptions: request, action, csrftoken, originalUrl } = context;
+    const maybeChallenge = Option.filter(bytesOfBase64Url(request.challenge), ({ length }) => length >= 16 && length <= 128);
+    return Option.map(maybeChallenge, (challenge) => ({
+      headerName,
+      hash,
+      challenge,
+      maybeRpId: Option.filter(request.rpId, (rpId): rpId is string => typeof rpId === "string" && rpId.length > 0 && rpId.length <= 200),
+      maybeAllowed: Option.map(request.allowCredentials, (allowed) => allowed.map(({ id }) => id)),
+      action,
+      csrftoken,
+      maybeOriginalUrl: Option.filter(originalUrl, (url): url is string => typeof url === "string" && url.length <= 2000),
+      flags: Record.getSomes({
+        isTfaEscalation: Option.filter(context.isTfaEscalation, isBoolean),
+        isNewPublishAuthEscalation: Option.filter(context.isNewPublishAuthEscalation, isBoolean),
+        isNewPasswordResetFlowEscalation: Option.filter(context.isNewPasswordResetFlowEscalation, isBoolean),
+      }),
+    }));
+  }),
+);
+
+/** A key's answer as npm's own page posts it. No user handle goes with it, which is null there. */
+const encodeResponse = Schema.encodeSync(Schema.Struct({
+  clientDataJSON: Schema.String,
+  authenticatorData: Schema.String,
+  signature: Schema.String,
+  userHandle: Schema.OptionFromNullOr(Schema.String),
+}));
+
+const Json = Schema.fromJsonString(Schema.Unknown);
+const Errors = Schema.Struct({ errorCount: Schema.Number });
+/** Whether npm's answer to the form is JSON that counts no error. */
+const accepts = (answer: string): boolean => Option.exists(Schema.decodeUnknownOption(Json)(answer), (parsed) =>
+  !Option.exists(Schema.decodeUnknownOption(Errors)(parsed), ({ errorCount }) => errorCount > 0));
 
 const challenged = (response: Response, html: string): boolean =>
   response.status === 403 || response.status === 503 || response.headers.has("cf-mitigated") ||
@@ -291,42 +289,37 @@ const challenged = (response: Response, html: string): boolean =>
 export const approveNpmSecurityKey = async (input: {
   readonly pageUrl: string;
   readonly sign: NpmSecurityKeySigner;
-  readonly fetch?: typeof fetch;
+  readonly fetch: typeof fetch;
 }): Promise<NpmSecurityKeyResult> => {
-  let page: URL;
-  try {
-    page = new URL(input.pageUrl);
-  } catch {
-    return unavailable("npm's security-key page is not a URL this connector can answer");
-  }
+  if (!URL.canParse(input.pageUrl)) return unavailable("npm's security-key page is not a URL this connector can answer");
+  const page = new URL(input.pageUrl);
   if (!allowedPage(page)) return unavailable("npm's security-key page is not on www.npmjs.com");
-  const fetchImpl = input.fetch ?? fetch;
-  let response: Response;
-  try {
-    response = await fetchImpl(page, { redirect: "manual", signal: AbortSignal.timeout(20_000), headers: { accept: "text/html" } });
-  } catch {
-    return unavailable("npm's security-key page could not be read");
-  }
+  // Called by a name of its own: a runtime's fetch refuses to be called as another object's method.
+  const { fetch: send } = input;
+  const maybeResponse = await send(page, { redirect: "manual", signal: AbortSignal.timeout(20_000), headers: { accept: "text/html" } })
+    .then((answered) => Option.some(answered), () => Option.none<Response>());
+  if (Option.isNone(maybeResponse)) return unavailable("npm's security-key page could not be read");
+  const response = maybeResponse.value;
   const html = await response.text().catch(() => "");
   if (html.length > PAGE_BYTES || challenged(response, html)) return unavailable("npm's security-key page is behind a challenge");
   if (!response.ok) return unavailable("npm's security-key page could not be read");
-  const context = readContext(html);
-  if (context === undefined) return unavailable("npm's security-key page has no WebAuthn ceremony");
-  const rpId = context.rpId === "" ? page.hostname : context.rpId;
-  let signed: NpmSecurityKeySign;
+  const maybeCeremony = ceremonyIn(html);
+  if (Option.isNone(maybeCeremony)) return unavailable("npm's security-key page has no WebAuthn ceremony");
+  const ceremony = maybeCeremony.value;
+  const rpId = Option.getOrElse(ceremony.maybeRpId, () => page.hostname);
   try {
     const clientDataJSON = bytesOf(JSON.stringify({
       type: "webauthn.get",
-      challenge: toBase64Url(context.challenge),
+      challenge: toBase64Url(ceremony.challenge),
       origin: page.origin,
       crossOrigin: false,
     }));
     const authenticatorData = concat([await sha256(bytesOf(rpId)), new Uint8Array([0x05, 0, 0, 0, 0])]);
-    signed = await input.sign(concat([authenticatorData, await sha256(clientDataJSON)]));
-    if (context.allowCredentials !== undefined && !context.allowCredentials.includes(signed.credentialId)) {
+    const signed = await input.sign(concat([authenticatorData, await sha256(clientDataJSON)]));
+    if (Option.exists(ceremony.maybeAllowed, (allowed) => !allowed.includes(signed.credentialId))) {
       return unavailable("npm asked for a different security key");
     }
-    const action = new URL(context.action, page);
+    const action = new URL(ceremony.action, page);
     if (action.origin !== page.origin || action.username !== "" || action.password !== "" || action.hash !== "") {
       return unavailable("npm's security-key form posts somewhere other than its page");
     }
@@ -335,32 +328,31 @@ export const approveNpmSecurityKey = async (input: {
       type: "public-key",
       id: signed.credentialId,
       rawId: signed.credentialId,
-      response: {
+      response: encodeResponse({
         clientDataJSON: toBase64Url(clientDataJSON),
         authenticatorData: toBase64Url(authenticatorData),
         signature: toBase64Url(derSignature),
-        userHandle: null,
-      },
+        userHandle: Option.none(),
+      }),
       clientExtensionResults: {},
     };
-    const body: Record<string, unknown> = { formName: "webauthn" };
-    if (context.isTfaEscalation !== undefined) body.isTfaEscalation = context.isTfaEscalation;
-    if (context.isNewPublishAuthEscalation !== undefined) body.isNewPublishAuthEscalation = context.isNewPublishAuthEscalation;
-    if (context.isNewPasswordResetFlowEscalation !== undefined) body.isNewPasswordResetFlowEscalation = context.isNewPasswordResetFlowEscalation;
-    body.webAuthnAssertion = assertion;
-    body.didOptForCooldown = false;
-    if (context.originalUrl !== undefined) body.originalUrl = context.originalUrl;
-    body.csrftoken = context.csrftoken;
-    body.errorCount = 0;
-    const cookie = extractCookieHeader(response.headers);
-    const postHeaders: Record<string, string> = {
+    const body = {
+      formName: "webauthn",
+      ...ceremony.flags,
+      webAuthnAssertion: assertion,
+      didOptForCooldown: false,
+      ...Record.getSomes({ originalUrl: ceremony.maybeOriginalUrl }),
+      csrftoken: ceremony.csrftoken,
+      errorCount: 0,
+    };
+    const postHeaders = {
       "content-type": "application/json",
       "x-requested-with": "XMLHttpRequest",
-      "manifest-hash": context.hash,
-      [context.headerName]: "1",
+      "manifest-hash": ceremony.hash,
+      [ceremony.headerName]: "1",
+      ...Record.getSomes({ cookie: extractCookieHeader(response.headers) }),
     };
-    if (cookie !== undefined) postHeaders.cookie = cookie;
-    const posted = await fetchImpl(action, {
+    const posted = await send(action, {
       method: "POST",
       redirect: "manual",
       signal: AbortSignal.timeout(20_000),
@@ -370,17 +362,7 @@ export const approveNpmSecurityKey = async (input: {
     if (posted.status === 403 || posted.headers.has("cf-mitigated")) return unavailable("npm's security-key page is behind a challenge");
     const text = await posted.text();
     if (posted.status !== 200) return unavailable("npm did not accept the organization's passkey");
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      return unavailable("npm did not accept the organization's passkey");
-    }
-    if (parsed !== null && typeof parsed === "object" && typeof (parsed as { errorCount?: unknown }).errorCount === "number" &&
-      (parsed as { errorCount: number }).errorCount > 0) {
-      return unavailable("npm did not accept the organization's passkey");
-    }
-    return { status: "submitted" };
+    return accepts(text) ? { status: "submitted" } : unavailable("npm did not accept the organization's passkey");
   } catch {
     return unavailable("the organization's passkey could not answer npm");
   }

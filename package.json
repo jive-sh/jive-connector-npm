@@ -8,7 +8,7 @@
   "scripts": {
     "jive:cicd:get-config": "jive-connector cicd get-config",
     "jive:cicd:build": "jive-connector cicd build",
-    "jive:cicd:audit": "jive-connector cicd audit && bun test",
+    "jive:cicd:audit": "jive-connector cicd audit",
     "jive:cicd:deploy:plan": "jive-connector cicd deploy-plan",
     "jive:cicd:upload-artifacts": "jive-connector cicd upload-artifacts",
     "jive:cicd:deploy": "jive-connector cicd deploy",

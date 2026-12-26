@@ -8,12 +8,15 @@ import type { Account, TrustedPublisher, TrustedPublisherClaims } from "../valid
 export class RegistryRequestFailed extends Data.TaggedError("RegistryRequestFailed")<{
   readonly operation: string;
   readonly detail: string;
-  readonly signInExpired?: true;
+  readonly signInExpired: boolean;
 }> {
   override get message(): string {
     return `npm registry: could not ${this.operation}: ${this.detail}`;
   }
 }
+
+/** A failure that says nothing of the sign-in. */
+export const registryFailure = (operation: string, detail: string): RegistryRequestFailed => new RegistryRequestFailed({ operation, detail, signInExpired: false });
 
 /** One registry operation acting as a person's account. */
 export interface AsAccount {
@@ -26,7 +29,8 @@ export type PackageAccess = "public" | "restricted";
 
 /** A write acting as a person's account. npm's second factor is a security key, not a password this write carries. */
 export interface WriteAsAccount extends AsAccount {
-  readonly otp?: string;
+  /** npm's one-time result, once its security-key page was approved. */
+  readonly maybeOtp: Option.Option<string>;
 }
 
 /**
@@ -72,7 +76,7 @@ export interface INpmRegistry {
   username(account: Account): Effect.fn.Return<string, RegistryRequestFailed>;
   /** Publishes `version` of a new package holding only `package.json`, under the `latest` dist-tag. */
   publishPlaceholder(input: WriteAsAccount & { readonly version: string; readonly description: string; readonly access: PackageAccess }): Effect.fn.Return<
-    WriteAnswer<void>,
+    WriteAnswer<"published">,
     RegistryRequestFailed
   >;
   /**
@@ -89,17 +93,17 @@ export interface INpmRegistry {
    * Asks npm to list the package's trusted publishers only for the security-key page npm puts in front of it. It changes
    * nothing at npm. `done` when npm listed them without asking for the key.
    */
-  askForSecurityKey(input: AsAccount): Effect.fn.Return<WriteAnswer<void>, RegistryRequestFailed>;
+  askForSecurityKey(input: AsAccount): Effect.fn.Return<WriteAnswer<"notAsked">, RegistryRequestFailed>;
   /** Adds a trusted publisher allowed to publish the package. */
   addTrustedPublisher(input: WriteAsAccount & { readonly claims: TrustedPublisherClaims }): Effect.fn.Return<
-    WriteAnswer<void>,
+    WriteAnswer<"added">,
     RegistryRequestFailed
   >;
   /** Deletes one trusted publisher; false when the registry has no publisher with that id. */
   removeTrustedPublisher(input: WriteAsAccount & { readonly id: string }): Effect.fn.Return<WriteAnswer<boolean>, RegistryRequestFailed>;
   access(input: AsAccount): Effect.fn.Return<PackageAccess, RegistryRequestFailed>;
   /** Makes a package public or restricted. npm guards it with the account's security key. */
-  setAccess(input: WriteAsAccount & { readonly access: PackageAccess }): Effect.fn.Return<WriteAnswer<void>, RegistryRequestFailed>;
+  setAccess(input: WriteAsAccount & { readonly access: PackageAccess }): Effect.fn.Return<WriteAnswer<"changed">, RegistryRequestFailed>;
   /** The names of the packages an npm organization has. */
   packagesOf(input: { readonly organization: string; readonly account: Account }): Effect.fn.Return<ReadonlyArray<string>, RegistryRequestFailed>;
   /** The names of the packages an account may publish, in name order. */
