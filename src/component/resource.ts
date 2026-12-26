@@ -6,16 +6,36 @@ import { publisherAttempt } from "./validators";
 import { verifiedPublisher } from "./trustState";
 
 const packageByName = async (ctx: QueryCtx, packageName: string) =>
-  Option.fromNullOr(await ctx.db.query("packages").withIndex("by_package_name", (q) => q.eq("packageName", packageName)).unique());
+  Option.fromNullOr(
+    await ctx.db
+      .query("packages")
+      .withIndex("by_package_name", (q) => q.eq("packageName", packageName))
+      .unique(),
+  );
 
 const reservationByName = async (ctx: QueryCtx, packageName: string) =>
-  Option.fromNullOr(await ctx.db.query("packageReservations").withIndex("by_package_name", (q) => q.eq("packageName", packageName)).unique());
+  Option.fromNullOr(
+    await ctx.db
+      .query("packageReservations")
+      .withIndex("by_package_name", (q) => q.eq("packageName", packageName))
+      .unique(),
+  );
 
 const claimByName = async (ctx: QueryCtx, packageName: string) =>
-  Option.fromNullOr(await ctx.db.query("provisioningClaims").withIndex("by_package_name", (q) => q.eq("packageName", packageName)).unique());
+  Option.fromNullOr(
+    await ctx.db
+      .query("provisioningClaims")
+      .withIndex("by_package_name", (q) => q.eq("packageName", packageName))
+      .unique(),
+  );
 
 const approvalByName = async (ctx: QueryCtx, packageName: string) =>
-  Option.fromNullOr(await ctx.db.query("passkeyApprovals").withIndex("by_package_name", (q) => q.eq("packageName", packageName)).unique());
+  Option.fromNullOr(
+    await ctx.db
+      .query("passkeyApprovals")
+      .withIndex("by_package_name", (q) => q.eq("packageName", packageName))
+      .unique(),
+  );
 
 const hasActiveClaim = async (ctx: QueryCtx, { packageName, holder }: { packageName: string; holder: string }) =>
   Option.exists(await claimByName(ctx, packageName), (claim) => claim.holder === holder && claim.expiresAt > Date.now());
@@ -37,8 +57,14 @@ export const packagesOfCodeRepositories = query({
   args: { codeRepositoryIds: v.array(v.string()) },
   returns: v.array(v.object({ packageName: v.string(), codeRepositoryId: v.string(), lastProvisionedAt: v.number() })),
   handler: async (ctx, { codeRepositoryIds }) => {
-    const packages = await Promise.all([...new Set(codeRepositoryIds)].map((id) =>
-      ctx.db.query("packages").withIndex("by_code_repository", (q) => q.eq("codeRepositoryId", id)).collect()));
+    const packages = await Promise.all(
+      [...new Set(codeRepositoryIds)].map((id) =>
+        ctx.db
+          .query("packages")
+          .withIndex("by_code_repository", (q) => q.eq("codeRepositoryId", id))
+          .collect(),
+      ),
+    );
     return packages.flat().map(({ packageName, codeRepositoryId, lastProvisionedAt }) => ({ packageName, codeRepositoryId, lastProvisionedAt }));
   },
 });
@@ -56,11 +82,14 @@ export const instanceId = query({
 
 export const packageRecord = internalQuery({
   args: { packageName: v.string() },
-  returns: v.union(v.null(), v.object({
-    codeRepositoryId: v.string(),
-    trustedPublishers: v.array(registeredPublisher),
-    verifiedPublishers: v.optional(v.array(verifiedPublisher)),
-  })),
+  returns: v.union(
+    v.null(),
+    v.object({
+      codeRepositoryId: v.string(),
+      trustedPublishers: v.array(registeredPublisher),
+      verifiedPublishers: v.optional(v.array(verifiedPublisher)),
+    }),
+  ),
   handler: async (ctx, { packageName }) => {
     const maybeRecord = await packageByName(ctx, packageName);
     if (Option.isNone(maybeRecord)) return;
@@ -107,9 +136,13 @@ export const release = internalMutation({
 /** Reserves an eligible package for its repository before any registry write. */
 export const reservePackage = internalMutation({
   args: reservationArgs,
-  returns: v.union(v.literal("claimLost"), v.literal("boundElsewhere"), v.object({
-    publisherAttempts: v.array(publisherAttempt),
-  })),
+  returns: v.union(
+    v.literal("claimLost"),
+    v.literal("boundElsewhere"),
+    v.object({
+      publisherAttempts: v.array(publisherAttempt),
+    }),
+  ),
   handler: async (ctx, args) => {
     const { packageName, codeRepositoryId } = args;
     if (!(await hasActiveClaim(ctx, args))) return "claimLost" as const;

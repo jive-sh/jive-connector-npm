@@ -23,12 +23,9 @@ export interface SubmitOrgPasskeyInput {
   readonly maybeCredentialId: Option.Option<string>;
 }
 
-export type SubmitOrgPasskeyResult =
-  | { readonly submitted: true; readonly credentialId: string }
-  | { readonly submitted: false; readonly reason: string };
+export type SubmitOrgPasskeyResult = { readonly submitted: true; readonly credentialId: string } | { readonly submitted: false; readonly reason: string };
 
-const isLoopbackHost = (hostname: string): boolean =>
-  hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1";
+const isLoopbackHost = (hostname: string): boolean => hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1";
 
 /**
  * Keeps live deployments strictly on `https://www.npmjs.com` (never loopback) and keeps loopback test registries
@@ -65,9 +62,14 @@ export const submitOrgPasskey = async (ctx: PasskeyActionCtx, input: SubmitOrgPa
     pageUrl,
     fetch,
     sign: async (signedBytes) => {
-      const { credentialId, signature } = await Effect.runPromise(signWithOrganizationPasskey(ctx, {
-        organization, rpId: NPM_RP_ID, maybeCredentialId, signedBytes: toArrayBuffer(signedBytes),
-      }));
+      const { credentialId, signature } = await Effect.runPromise(
+        signWithOrganizationPasskey(ctx, {
+          organization,
+          rpId: NPM_RP_ID,
+          maybeCredentialId,
+          signedBytes: toArrayBuffer(signedBytes),
+        }),
+      );
       maybeSigned = Option.some(credentialId);
       return { credentialId, signature: new Uint8Array(signature) };
     },
@@ -82,11 +84,14 @@ export const submitOrgPasskey = async (ctx: PasskeyActionCtx, input: SubmitOrgPa
  * Keeps what npm's approval of a page the passkey answered proves: which credential npm knows, and that the account's
  * setup step is done. Call it only once npm's result endpoint says approved, since npm answers a submitted form first.
  */
-export const passkeyAccepted = async (ctx: PasskeyActionCtx, input: {
-  readonly organization: string;
-  readonly connection: string;
-  readonly credentialId: string;
-}): Promise<void> => {
+export const passkeyAccepted = async (
+  ctx: PasskeyActionCtx,
+  input: {
+    readonly organization: string;
+    readonly connection: string;
+    readonly credentialId: string;
+  },
+): Promise<void> => {
   const { organization, connection, credentialId } = input;
   await ctx.runMutation(internal.passkeyReference.noteAccepted, { organization, passkeyId: credentialId });
   await Effect.runPromise(recordSetupStep(ctx, { connection, organization, step: PASSKEY_STEP }));

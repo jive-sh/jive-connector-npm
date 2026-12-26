@@ -8,7 +8,9 @@ import { npmRegistryUrl } from "./npm/registryUrl";
 import { beginWebLogin, endWebSession, NPM_LOGIN_ORIGIN, pollWebLogin } from "./npm/webLogin";
 
 const deviceSignIn = defineDeviceSignIn({
-  system: "npm", name: "npm", verification: DeviceVerification.Page({ url: NPM_LOGIN_ORIGIN }),
+  system: "npm",
+  name: "npm",
+  verification: DeviceVerification.Page({ url: NPM_LOGIN_ORIGIN }),
   maybeSealingKey: () => Option.fromUndefinedOr(env.CONNECTION_KEY),
   begin: async ({ requested }) => {
     const asked = connector.request(requested);
@@ -19,20 +21,28 @@ const deviceSignIn = defineDeviceSignIn({
     });
   },
   approve: async (ctx, { organization, deviceCode, requested }): Promise<DeviceSignInAttempt> => {
-    const maybeResult = await pollWebLogin(deviceCode, npmRegistryUrl()).then((polled) => Option.some(polled), () => Option.none());
+    const maybeResult = await pollWebLogin(deviceCode, npmRegistryUrl()).then(
+      (polled) => Option.some(polled),
+      () => Option.none(),
+    );
     if (Option.isNone(maybeResult)) return { status: "retry", extraMs: 0 };
     const result = maybeResult.value;
     if (result.status === "pending") return { status: "retry", extraMs: result.extraMs };
     if (result.status === "expired") return result;
     const blob = npmBlob({ token: result.token, endable: true, maybeSessionExpiresAt: Option.some(result.expiresAt), maybePasskeyId: Option.none() });
-    const maybeAnswer = await ctx.runAction(api.connection.connect, { organization, reach: ["*"], requested, blob })
-      .then((connected) => Option.some(connected), () => Option.none());
+    const maybeAnswer = await ctx.runAction(api.connection.connect, { organization, reach: ["*"], requested, blob }).then(
+      (connected) => Option.some(connected),
+      () => Option.none(),
+    );
     if (Option.isNone(maybeAnswer)) return { status: "refused", reason: "npm could not complete the sign-in." };
     const answer = maybeAnswer.value;
     if (answer.status === "connected") {
       return {
-        status: "connected", account: answer.account.name, maybeConnectionId: Option.some(answer.connection),
-        maybePreviousNotEnded: "previousNotEnded" in answer && typeof answer.previousNotEnded === "string" ? Option.some(answer.previousNotEnded) : Option.none(),
+        status: "connected",
+        account: answer.account.name,
+        maybeConnectionId: Option.some(answer.connection),
+        maybePreviousNotEnded:
+          "previousNotEnded" in answer && typeof answer.previousNotEnded === "string" ? Option.some(answer.previousNotEnded) : Option.none(),
       };
     }
     await endWebSession(result.token, npmRegistryUrl()).catch(() => false);

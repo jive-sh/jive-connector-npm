@@ -6,9 +6,7 @@ export const NPM_LOGIN_ORIGIN = "https://www.npmjs.com";
 const LOGIN_WINDOW_MS = 10 * 60 * 1000;
 const SESSION_MS = NPM_SESSION_MINUTES * 60 * 1000;
 const POLL_MS = 5000;
-export type WebLoginAnswer = { status: "pending"; extraMs: number }
-  | { status: "expired" }
-  | { status: "connected"; token: string; expiresAt: number };
+export type WebLoginAnswer = { status: "pending"; extraMs: number } | { status: "expired" } | { status: "connected"; token: string; expiresAt: number };
 
 const registry = (registryUrl: string) => {
   const url = new URL(registryUrl);
@@ -42,43 +40,66 @@ export async function beginWebLogin(registryUrl: string): Promise<Option.Option<
   const startedAt = Date.now();
   const base = registry(registryUrl);
   const response = await fetch(new URL("/-/v1/login", base), {
-    method: "POST", redirect: "manual", signal: AbortSignal.timeout(20_000),
-    headers: { "content-type": "application/json", "npm-auth-type": "web", accept: "application/json" }, body: "{}",
+    method: "POST",
+    redirect: "manual",
+    signal: AbortSignal.timeout(20_000),
+    headers: { "content-type": "application/json", "npm-auth-type": "web", accept: "application/json" },
+    body: "{}",
   });
   if (!response.ok) return Option.none();
   const maybeAddresses = Option.flatMap(Schema.decodeUnknownOption(Login)(await response.text()), ({ loginUrl, doneUrl }) =>
-    Option.all({ browser: addressOn(loginUrl, NPM_LOGIN_ORIGIN, "/login"), poll: addressOn(doneUrl, base.origin, "/-/") }));
-  return Option.map(Option.filter(maybeAddresses, ({ browser, poll }) => browser.href !== poll.href), ({ browser, poll }) => ({
-    deviceCode: encodeDeviceCode({ poll: poll.href, startedAt }), userCode: "", maybeVerificationUrl: Option.none(),
-    maybeVerificationUrlComplete: Option.some(browser.href), expiresAt: startedAt + LOGIN_WINDOW_MS, intervalMs: POLL_MS,
-  }));
+    Option.all({ browser: addressOn(loginUrl, NPM_LOGIN_ORIGIN, "/login"), poll: addressOn(doneUrl, base.origin, "/-/") }),
+  );
+  return Option.map(
+    Option.filter(maybeAddresses, ({ browser, poll }) => browser.href !== poll.href),
+    ({ browser, poll }) => ({
+      deviceCode: encodeDeviceCode({ poll: poll.href, startedAt }),
+      userCode: "",
+      maybeVerificationUrl: Option.none(),
+      maybeVerificationUrlComplete: Option.some(browser.href),
+      expiresAt: startedAt + LOGIN_WINDOW_MS,
+      intervalMs: POLL_MS,
+    }),
+  );
 }
 
 export async function pollWebLogin(deviceCode: string, registryUrl: string): Promise<WebLoginAnswer> {
   const base = registry(registryUrl);
   const maybeLogin = Option.flatMap(Schema.decodeUnknownOption(DeviceCode)(deviceCode), ({ poll, startedAt }) =>
-    Option.map(addressOn(poll, base.origin, "/-/"), (url) => ({ url, startedAt })));
+    Option.map(addressOn(poll, base.origin, "/-/"), (url) => ({ url, startedAt })),
+  );
   if (Option.isNone(maybeLogin) || maybeLogin.value.startedAt + LOGIN_WINDOW_MS <= Date.now()) return { status: "expired" };
   const { url, startedAt } = maybeLogin.value;
   // A registry outage or rate limit is no answer about the sign-in, so the login keeps waiting until its window closes.
-  const maybeResponse = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(20_000), headers: { accept: "application/json" } })
-    .then((response) => Option.some(response), () => Option.none<Response>());
+  const maybeResponse = await fetch(url, { redirect: "manual", signal: AbortSignal.timeout(20_000), headers: { accept: "application/json" } }).then(
+    (response) => Option.some(response),
+    () => Option.none<Response>(),
+  );
   if (Option.isNone(maybeResponse)) return { status: "pending", extraMs: 0 };
   const response = maybeResponse.value;
   if (response.status === 202 || response.status === 429 || response.status >= 500) {
     const maybeSeconds = Option.filter(Option.map(Option.fromNullOr(response.headers.get("retry-after")), Number), Number.isSafeInteger);
-    return { status: "pending", extraMs: Option.match(maybeSeconds, { onNone: () => 0, onSome: (seconds) => Math.max(0, Math.min(seconds, 60) * 1000 - POLL_MS) }) };
+    return {
+      status: "pending",
+      extraMs: Option.match(maybeSeconds, { onNone: () => 0, onSome: (seconds) => Math.max(0, Math.min(seconds, 60) * 1000 - POLL_MS) }),
+    };
   }
   if (!response.ok) return { status: "expired" };
   const maybeToken = await tokenIn(response, (token) => token.length >= 16 && token.length <= 4096 && !/\s/.test(token));
-  return Option.match(maybeToken, { onNone: () => ({ status: "expired" }), onSome: (token) => ({ status: "connected", token, expiresAt: startedAt + SESSION_MS }) });
+  return Option.match(maybeToken, {
+    onNone: () => ({ status: "expired" }),
+    onSome: (token) => ({ status: "connected", token, expiresAt: startedAt + SESSION_MS }),
+  });
 }
 
 /** The same session logout used by npm CLI. Never put the request or response body in an error. */
 export async function endWebSession(token: string, registryUrl: string): Promise<boolean> {
   const url = new URL(`/-/user/token/${encodeURIComponent(token)}`, registry(registryUrl));
   const response = await fetch(url, {
-    method: "DELETE", redirect: "manual", signal: AbortSignal.timeout(20_000), headers: { authorization: `Bearer ${token}` },
+    method: "DELETE",
+    redirect: "manual",
+    signal: AbortSignal.timeout(20_000),
+    headers: { authorization: `Bearer ${token}` },
   });
   return response.ok || response.status === 401 || response.status === 404;
 }
@@ -93,19 +114,24 @@ export interface WebApproval {
 export function webApprovalOf(pageUrl: string, resultUrl: string, registryUrl: string): Option.Option<WebApproval> {
   const base = registry(registryUrl);
   const loopback = base.protocol === "http:" && base.hostname === "127.0.0.1";
-  const maybePage = Option.orElse(addressOn(pageUrl, NPM_LOGIN_ORIGIN, "/"), () => loopback ? addressOn(pageUrl, base.origin, "/") : Option.none());
-  return Option.map(Option.all({ page: maybePage, poll: addressOn(resultUrl, base.origin, "/-/") }), ({ page, poll }) => ({ page: page.href, poll: poll.href }));
+  const maybePage = Option.orElse(addressOn(pageUrl, NPM_LOGIN_ORIGIN, "/"), () => (loopback ? addressOn(pageUrl, base.origin, "/") : Option.none()));
+  return Option.map(Option.all({ page: maybePage, poll: addressOn(resultUrl, base.origin, "/-/") }), ({ page, poll }) => ({
+    page: page.href,
+    poll: poll.href,
+  }));
 }
 
-export async function pollWebApproval(poll: string, registryUrl: string): Promise<
-  { status: "pending" } | { status: "expired" } | { status: "approved"; otp: string }
-> {
+export async function pollWebApproval(
+  poll: string,
+  registryUrl: string,
+): Promise<{ status: "pending" } | { status: "expired" } | { status: "approved"; otp: string }> {
   const maybeUrl = addressOn(poll, registry(registryUrl).origin, "/-/");
   if (Option.isNone(maybeUrl)) return { status: "expired" };
   const response = await fetch(maybeUrl.value, { redirect: "manual", signal: AbortSignal.timeout(20_000), headers: { accept: "application/json" } });
   if (response.status === 202) return { status: "pending" };
   if (response.status !== 200) return { status: "expired" };
   return Option.match(await tokenIn(response, (token) => /^[\x21-\x7e]{1,4096}$/.test(token)), {
-    onNone: () => ({ status: "expired" }), onSome: (otp) => ({ status: "approved", otp }),
+    onNone: () => ({ status: "expired" }),
+    onSome: (otp) => ({ status: "approved", otp }),
   });
 }

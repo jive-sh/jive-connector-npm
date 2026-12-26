@@ -7,21 +7,25 @@ import { internalMutation, internalQuery, mutation, type MutationCtx, type Query
  * and whether an account's setup is done are kept by jive-abstract-connector and the organization's server.
  */
 
-const isValidOrganization = (organization: string): boolean =>
-  organization.trim().length > 0 && organization.length <= 200 && !/[\r\n]/.test(organization);
+const isValidOrganization = (organization: string): boolean => organization.trim().length > 0 && organization.length <= 200 && !/[\r\n]/.test(organization);
 
-const isValidPasskeyId = (passkeyId: string): boolean =>
-  passkeyId.length > 0 && passkeyId.length <= 200 && !/[\s\r\n]/.test(passkeyId);
+const isValidPasskeyId = (passkeyId: string): boolean => passkeyId.length > 0 && passkeyId.length <= 200 && !/[\s\r\n]/.test(passkeyId);
 
 const referenceOf = async (ctx: QueryCtx | MutationCtx, organization: string) =>
-  Option.fromNullOr(await ctx.db.query("passkeyReferences").withIndex("by_organization", (q) => q.eq("organization", organization)).unique());
+  Option.fromNullOr(
+    await ctx.db
+      .query("passkeyReferences")
+      .withIndex("by_organization", (q) => q.eq("organization", organization))
+      .unique(),
+  );
 
 async function keep(ctx: MutationCtx, { organization, passkeyId }: { readonly organization: string; readonly passkeyId: string }): Promise<void> {
   if (!isValidOrganization(organization) || !isValidPasskeyId(passkeyId)) return;
   const maybeExisting = await referenceOf(ctx, organization);
   if (Option.isNone(maybeExisting)) await ctx.db.insert("passkeyReferences", { organization, passkeyId });
   // A replacement drops what 0.4.0 kept beside it: a signer handle that no longer works, and unproven verifications.
-  else if (!Option.contains(Option.fromUndefinedOr(maybeExisting.value.passkeyId), passkeyId)) await ctx.db.replace(maybeExisting.value._id, { organization, passkeyId });
+  else if (!Option.contains(Option.fromUndefinedOr(maybeExisting.value.passkeyId), passkeyId))
+    await ctx.db.replace(maybeExisting.value._id, { organization, passkeyId });
 }
 
 const referenceArgs = { organization: v.string(), passkeyId: v.string() };

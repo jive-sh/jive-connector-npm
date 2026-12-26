@@ -22,7 +22,9 @@ interface Signed {
 /** Signs GitHub's token for the job, with the claims, audience and lifetime `change` makes of the usual ones. */
 let sign: ReturnType<typeof signer>;
 let signWithOtherKey: ReturnType<typeof signer>;
-const withClaims = (claims: Claims) => (usual: Signed): Signed => ({ ...usual, claims: { ...usual.claims, ...claims } });
+const withClaims =
+  (claims: Claims) =>
+  (usual: Signed): Signed => ({ ...usual, claims: { ...usual.claims, ...claims } });
 
 const baseClaims = {
   repository: "jive-sh/example",
@@ -40,14 +42,19 @@ const baseClaims = {
   runner_environment: "github-hosted",
 };
 
-const signer = (privateKey: CryptoKey) => (change: (usual: Signed) => Signed = (usual) => usual) => {
-  const { claims, audience, issuer, maybeExpiresIn } = change({
-    claims: baseClaims, audience: "npm:registry.npmjs.org", issuer: "https://token.actions.githubusercontent.com", maybeExpiresIn: Option.some(300),
-  });
-  const jwt = new SignJWT(claims).setProtectedHeader({ alg: "RS256", kid: "key-1" }).setIssuer(issuer).setAudience(audience).setIssuedAt();
-  if (Option.isSome(maybeExpiresIn)) jwt.setExpirationTime(Math.floor(Date.now() / 1000) + maybeExpiresIn.value);
-  return jwt.sign(privateKey);
-};
+const signer =
+  (privateKey: CryptoKey) =>
+  (change: (usual: Signed) => Signed = (usual) => usual) => {
+    const { claims, audience, issuer, maybeExpiresIn } = change({
+      claims: baseClaims,
+      audience: "npm:registry.npmjs.org",
+      issuer: "https://token.actions.githubusercontent.com",
+      maybeExpiresIn: Option.some(300),
+    });
+    const jwt = new SignJWT(claims).setProtectedHeader({ alg: "RS256", kid: "key-1" }).setIssuer(issuer).setAudience(audience).setIssuedAt();
+    if (Option.isSome(maybeExpiresIn)) jwt.setExpirationTime(Math.floor(Date.now() / 1000) + maybeExpiresIn.value);
+    return jwt.sign(privateKey);
+  };
 
 beforeAll(async () => {
   const github = await generateKeyPair("RS256", { extractable: true });
@@ -71,7 +78,10 @@ describe("the ID token a job brings is checked against GitHub's keys before npm 
 
   test.each([
     { name: "another repository", claims: { repository: "jive-sh/other" } },
-    { name: "a repository of three parts", claims: { repository: "jive-sh/example/x", workflow_ref: "jive-sh/example/x/.github/workflows/pipeline.yml@refs/heads/main" } },
+    {
+      name: "a repository of three parts",
+      claims: { repository: "jive-sh/example/x", workflow_ref: "jive-sh/example/x/.github/workflows/pipeline.yml@refs/heads/main" },
+    },
     { name: "the workflow of another repository", claims: { workflow_ref: "jive-sh/another/.github/workflows/pipeline.yml@refs/heads/main" } },
     { name: "a workflow on another ref", claims: { workflow_ref: "jive-sh/example/.github/workflows/pipeline.yml@refs/heads/other" } },
     { name: "a workflow in a folder of its own", claims: { workflow_ref: "jive-sh/example/.github/workflows/x/pipeline.yml@refs/heads/main" } },
@@ -129,16 +139,28 @@ describe("two audience tokens identify the same deploy job", () => {
     const jiveToken = await sign((usual) => ({ ...usual, audience: "https://api.jive.sh" }));
     const { payload } = await jwtVerify(jiveToken, keys, { issuer: GITHUB_ACTIONS_ISSUER, audience: "https://api.jive.sh" });
     const idToken = await sign(withClaims(change));
-    return Effect.runPromise(Effect.result(verifyNpmPublishJob({
-      verifiedJiveIdentity: { ...payload, issuer: GITHUB_ACTIONS_ISSUER }, idToken, maybeKeys: Option.some(keys),
-    })));
+    return Effect.runPromise(
+      Effect.result(
+        verifyNpmPublishJob({
+          verifiedJiveIdentity: { ...payload, issuer: GITHUB_ACTIONS_ISSUER },
+          idToken,
+          maybeKeys: Option.some(keys),
+        }),
+      ),
+    );
   }
 
   test("returns publisher context and immutable IDs from the authenticated Jive identity", async () => {
-    expect(await verifyPair()).toMatchObject({ _tag: "Success", success: {
-      repositoryId: "101", repositoryOwnerId: "42", repository: expected.repository,
-      workflowFile: "pipeline.yml", environment: "latest",
-    } });
+    expect(await verifyPair()).toMatchObject({
+      _tag: "Success",
+      success: {
+        repositoryId: "101",
+        repositoryOwnerId: "42",
+        repository: expected.repository,
+        workflowFile: "pipeline.yml",
+        environment: "latest",
+      },
+    });
   });
 
   test.each([
@@ -159,40 +181,51 @@ describe("exchanging the ID token at the registry", () => {
   /** Per package, whether a publisher trusts the job; a package not listed is unknown. */
   const publishers = new Map<string, boolean>();
   let mode: "normal" | "garbled" | "down" = "normal";
-  const serve = () => Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    fetch: async (request) => {
-      const path = new URL(request.url).pathname;
-      const maybeName = Option.map(between(path, "/-/npm/v1/oidc/token/exchange/package/", ""), decodeURIComponent);
-      if (Option.isNone(maybeName) || request.method !== "POST") return new Response("Not found", { status: 404 });
-      seen.push({ path, maybeBearer: bearerOf(request), body: await request.text() });
-      if (mode === "down") return new Response("gateway timeout", { status: 503 });
-      const maybeTrusted = Option.fromUndefinedOr(publishers.get(maybeName.value));
-      if (Option.isNone(maybeTrusted)) return json({ message: "OIDC token exchange error - package not found" }, 404);
-      if (!maybeTrusted.value) return json({ message: "OIDC token exchange error - unauthorized" }, 401);
-      if (mode === "garbled") return json({ token: PRIVATE_TOKEN, unexpected: true }, 201);
-      return json({ token_type: "oidc", token: PRIVATE_TOKEN, created: "2026-11-30T10:30:00.000Z", expires: "2026-11-30T11:30:00.000Z" }, 201);
-    },
-  });
+  const serve = () =>
+    Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: async (request) => {
+        const path = new URL(request.url).pathname;
+        const maybeName = Option.map(between(path, "/-/npm/v1/oidc/token/exchange/package/", ""), decodeURIComponent);
+        if (Option.isNone(maybeName) || request.method !== "POST") return new Response("Not found", { status: 404 });
+        seen.push({ path, maybeBearer: bearerOf(request), body: await request.text() });
+        if (mode === "down") return new Response("gateway timeout", { status: 503 });
+        const maybeTrusted = Option.fromUndefinedOr(publishers.get(maybeName.value));
+        if (Option.isNone(maybeTrusted)) return json({ message: "OIDC token exchange error - package not found" }, 404);
+        if (!maybeTrusted.value) return json({ message: "OIDC token exchange error - unauthorized" }, 401);
+        if (mode === "garbled") return json({ token: PRIVATE_TOKEN, unexpected: true }, 201);
+        return json({ token_type: "oidc", token: PRIVATE_TOKEN, created: "2026-11-30T10:30:00.000Z", expires: "2026-11-30T11:30:00.000Z" }, 201);
+      },
+    });
   let server: ReturnType<typeof serve>;
-  beforeAll(() => { server = serve(); });
+  beforeAll(() => {
+    server = serve();
+  });
   afterAll(() => server.stop(true));
 
-  const exchange = (packageName: string) => Effect.runPromise(pipe(
-    Effect.gen(function* () {
-      return yield* (yield* NpmRegistry).exchangeIdToken({ packageName, idToken: "the-job-id-token" });
-    }),
-    Effect.provide(npmRegistryLayer(server.url.origin)),
-    Effect.result,
-  ));
+  const exchange = (packageName: string) =>
+    Effect.runPromise(
+      pipe(
+        Effect.gen(function* () {
+          return yield* (yield* NpmRegistry).exchangeIdToken({ packageName, idToken: "the-job-id-token" });
+        }),
+        Effect.provide(npmRegistryLayer(server.url.origin)),
+        Effect.result,
+      ),
+    );
 
   test("a trusted job gets a token for that package, from npm's exchange path, carrying only its ID token", async () => {
     mode = "normal";
     publishers.set("@jive-sh/example", true);
     const result = await exchange("@jive-sh/example");
-    expect(result).toMatchObject({ _tag: "Success", success: { status: "exchanged", token: PRIVATE_TOKEN, expiresAt: Date.parse("2026-11-30T11:30:00.000Z") } });
-    expect(Arr.last(seen)).toEqual(Option.some({ path: "/-/npm/v1/oidc/token/exchange/package/@jive-sh%2fexample", maybeBearer: Option.some("the-job-id-token"), body: "" }));
+    expect(result).toMatchObject({
+      _tag: "Success",
+      success: { status: "exchanged", token: PRIVATE_TOKEN, expiresAt: Date.parse("2026-11-30T11:30:00.000Z") },
+    });
+    expect(Arr.last(seen)).toEqual(
+      Option.some({ path: "/-/npm/v1/oidc/token/exchange/package/@jive-sh%2fexample", maybeBearer: Option.some("the-job-id-token"), body: "" }),
+    );
   });
 
   test("a job no publisher trusts, or a package npm doesn't have, can't be exchanged, and that is not a failure", async () => {

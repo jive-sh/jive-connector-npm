@@ -8,14 +8,29 @@ import { submitOrgPasskey } from "../src/component/npm/orgPasskey";
 import * as passkeyReference from "../src/component/passkeyReference";
 import schema from "../src/component/schema";
 import {
-  approveNpmSecurityKey, bytesOfBase64Url, isNpmAccountName, NPM_RP_ID, npmPasskeySetupInstructions, npmPasskeySetupOf, npmTfaSettingsUrl, rawEcdsaToDer, toBase64Url,
+  approveNpmSecurityKey,
+  bytesOfBase64Url,
+  isNpmAccountName,
+  NPM_RP_ID,
+  npmPasskeySetupInstructions,
+  npmPasskeySetupOf,
+  npmTfaSettingsUrl,
+  rawEcdsaToDer,
+  toBase64Url,
 } from "../src/npmSecurityKey";
 import { withEnvironment } from "./environment";
 import { bodyOf, headerOf, json } from "./json";
 import { asking, bytesOf, CHALLENGE, Form, html, makePasskey, npmSite, pageWith } from "./passkey";
 
 const page = (rpId = "127.0.0.1", keys: ReadonlyArray<string> = ["cred-1"]) =>
-  pageWith({ ...asking(rpId, keys), errorCount: 4, isTfaEscalation: false, isNewPublishAuthEscalation: true, isNewPasswordResetFlowEscalation: false, originalUrl: "/settings" });
+  pageWith({
+    ...asking(rpId, keys),
+    errorCount: 4,
+    isTfaEscalation: false,
+    isNewPublishAuthEscalation: true,
+    isNewPasswordResetFlowEscalation: false,
+    originalUrl: "/settings",
+  });
 
 test("posts npm's webauthn form and does not post when the page is a challenge or asks for another key", async () => {
   const posted: Array<{ readonly headers: Headers; readonly body: string }> = [];
@@ -41,34 +56,55 @@ test("posts npm's webauthn form and does not post when the page is a challenge o
     expect(await approveNpmSecurityKey({ pageUrl, sign, fetch })).toEqual({ status: "submitted" });
     expect(posted).toHaveLength(1);
     for (const { headers, body } of posted) {
-      for (const [name, value] of [["content-type", "application/json"], ["x-requested-with", "XMLHttpRequest"], ["manifest-hash", "manifest-1"], ["x-spiferack", "1"]] as const) {
+      for (const [name, value] of [
+        ["content-type", "application/json"],
+        ["x-requested-with", "XMLHttpRequest"],
+        ["manifest-hash", "manifest-1"],
+        ["x-spiferack", "1"],
+      ] as const) {
         expect(Option.fromNullOr(headers.get(name))).toEqual(Option.some(value));
       }
       expect(headers.has("cookie")).toBe(false);
       expect(JSON.parse(body)).toMatchObject({
-        formName: "webauthn", isTfaEscalation: false, isNewPublishAuthEscalation: true, isNewPasswordResetFlowEscalation: false,
-        didOptForCooldown: false, originalUrl: "/settings", csrftoken: "csrf-1", errorCount: 0,
+        formName: "webauthn",
+        isTfaEscalation: false,
+        isNewPublishAuthEscalation: true,
+        isNewPasswordResetFlowEscalation: false,
+        didOptForCooldown: false,
+        originalUrl: "/settings",
+        csrftoken: "csrf-1",
+        errorCount: 0,
       });
       const { id, rawId, response } = bodyOf(Form, body).webAuthnAssertion;
       expect([id, rawId]).toEqual(["cred-1", "cred-1"]);
       expect(response.userHandle).toEqual(Option.none());
       expect(response.signature).toBe(toBase64Url(rawEcdsaToDer(signed)));
       expect(JSON.parse(new TextDecoder().decode(bytesOf(response.clientDataJSON)))).toMatchObject({
-        type: "webauthn.get", origin: server.url.origin, crossOrigin: false, challenge: CHALLENGE,
+        type: "webauthn.get",
+        origin: server.url.origin,
+        crossOrigin: false,
+        challenge: CHALLENGE,
       });
     }
-    expect(await approveNpmSecurityKey({ pageUrl, sign: async () => ({ credentialId: "other-key", signature: new Uint8Array(64) }), fetch }))
-      .toEqual({ status: "unavailable", reason: "npm asked for a different security key" });
-    expect(await approveNpmSecurityKey({ pageUrl, sign: async () => ({ credentialId: "cred-1", signature: new Uint8Array(63).fill(7) }), fetch }))
-      .toEqual({ status: "unavailable", reason: "the organization's passkey could not answer npm" });
+    expect(await approveNpmSecurityKey({ pageUrl, sign: async () => ({ credentialId: "other-key", signature: new Uint8Array(64) }), fetch })).toEqual({
+      status: "unavailable",
+      reason: "npm asked for a different security key",
+    });
+    expect(await approveNpmSecurityKey({ pageUrl, sign: async () => ({ credentialId: "cred-1", signature: new Uint8Array(63).fill(7) }), fetch })).toEqual({
+      status: "unavailable",
+      reason: "the organization's passkey could not answer npm",
+    });
     expect(await approveNpmSecurityKey({ pageUrl: `${server.url.origin}/challenge`, sign, fetch })).toEqual({
-      status: "unavailable", reason: "npm's security-key page is behind a challenge",
+      status: "unavailable",
+      reason: "npm's security-key page is behind a challenge",
     });
     expect(await approveNpmSecurityKey({ pageUrl: "https://example.com/login", sign, fetch })).toEqual({
-      status: "unavailable", reason: "npm's security-key page is not on www.npmjs.com",
+      status: "unavailable",
+      reason: "npm's security-key page is not on www.npmjs.com",
     });
     expect(await approveNpmSecurityKey({ pageUrl: "nowhere", sign, fetch })).toEqual({
-      status: "unavailable", reason: "npm's security-key page is not a URL this connector can answer",
+      status: "unavailable",
+      reason: "npm's security-key page is not a URL this connector can answer",
     });
     expect(posted).toHaveLength(1);
   } finally {
@@ -142,12 +178,14 @@ test("derives and validates npm TFA setup deep links and onboarding instructions
     expect(npmTfaSettingsUrl(account)).toEqual(Option.some(`https://www.npmjs.com/settings/${account}/tfa`));
   }
   expect(npmPasskeySetupInstructions("jive-sh")).toBe("Click Add Security Key and choose Jive (jive-sh)");
-  expect(npmPasskeySetupOf({ account: "acme-bot", organization: "jive-sh" })).toEqual(Option.some({
-    rpId: NPM_RP_ID,
-    account: "acme-bot",
-    tfaSetupUrl: "https://www.npmjs.com/settings/acme-bot/tfa",
-    instructions: "Click Add Security Key and choose Jive (jive-sh)",
-  }));
+  expect(npmPasskeySetupOf({ account: "acme-bot", organization: "jive-sh" })).toEqual(
+    Option.some({
+      rpId: NPM_RP_ID,
+      account: "acme-bot",
+      tfaSetupUrl: "https://www.npmjs.com/settings/acme-bot/tfa",
+      instructions: "Click Add Security Key and choose Jive (jive-sh)",
+    }),
+  );
 
   for (const invalid of ["", ".", "..", ".hidden", "-dash", "_under", "@acme", "a/b", "a?x=1", "a#frag", "a%2fb", "a b", "../admin", "a".repeat(201)]) {
     expect(isNpmAccountName(invalid)).toBe(false);
@@ -182,7 +220,8 @@ describe("rawEcdsaToDer", () => {
   });
 
   test("refuses anything but 64 bytes, a DER signature among them", () => {
-    for (const length of [0, 32, 63, 65, 70, 72]) expect(() => rawEcdsaToDer(new Uint8Array(length).fill(0x30))).toThrow("Expected 64-byte raw P-256 ECDSA signature");
+    for (const length of [0, 32, 63, 65, 70, 72])
+      expect(() => rawEcdsaToDer(new Uint8Array(length).fill(0x30))).toThrow("Expected 64-byte raw P-256 ECDSA signature");
   });
 
   test("makes signatures Node's DER verifier accepts, with and without the zero in front", async () => {
@@ -217,9 +256,13 @@ describe("the page's cookies", () => {
   const pageUrl = "https://www.npmjs.com/auth/cli/1";
 
   test("go back with the form, each by its name and value alone", async () => {
-    const { cookies, send } = site(() => withCookies(page(NPM_RP_ID), [
-      "_cs=csrf-cookie-1; Path=/; HttpOnly; Secure; SameSite=Lax", "spiferack=sess-2; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT", "token=abc==; Path=/",
-    ]));
+    const { cookies, send } = site(() =>
+      withCookies(page(NPM_RP_ID), [
+        "_cs=csrf-cookie-1; Path=/; HttpOnly; Secure; SameSite=Lax",
+        "spiferack=sess-2; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT",
+        "token=abc==; Path=/",
+      ]),
+    );
     expect(await approveNpmSecurityKey({ pageUrl, sign, fetch: send })).toEqual({ status: "submitted" });
     expect(cookies).toEqual([Option.some("_cs=csrf-cookie-1; spiferack=sess-2; token=abc==")]);
   });
@@ -236,8 +279,13 @@ describe("the page's cookies", () => {
   });
 
   test("never go to another site, whose form isn't answered", async () => {
-    const { cookies, send } = site(() => withCookies(page(NPM_RP_ID).replace("/login/security-key", "https://evil.example/login/security-key"), ["_cs=secret-cookie; Path=/; HttpOnly"]));
-    expect(await approveNpmSecurityKey({ pageUrl, sign, fetch: send })).toEqual({ status: "unavailable", reason: "npm's security-key form posts somewhere other than its page" });
+    const { cookies, send } = site(() =>
+      withCookies(page(NPM_RP_ID).replace("/login/security-key", "https://evil.example/login/security-key"), ["_cs=secret-cookie; Path=/; HttpOnly"]),
+    );
+    expect(await approveNpmSecurityKey({ pageUrl, sign, fetch: send })).toEqual({
+      status: "unavailable",
+      reason: "npm's security-key form posts somewhere other than its page",
+    });
     expect(cookies).toEqual([]);
   });
 });

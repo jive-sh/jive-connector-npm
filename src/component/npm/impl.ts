@@ -35,18 +35,22 @@ const PUBLISH_PERMISSION = "createPackage";
 const TRUST_REFUSED_TOKEN =
   "npm answered 403 to the connection's token. npm's trusted-publisher calls refuse a granular access token that bypasses two-factor authentication " +
   "(https://docs.npmjs.com/cli/v11/commands/npm-trust/#prerequisites). An organization owner sets up this package's trusted publisher once " +
-  "with \"Set up trusted publishing\" on the npm connector in Jive's Connectors page, then deploys again";
+  'with "Set up trusted publishing" on the npm connector in Jive\'s Connectors page, then deploys again';
 
-const TrustConfigs = Schema.fromJsonString(Schema.Array(Schema.Struct({
-  id: Schema.String,
-  type: Schema.String,
-  permissions: Schema.OptionFromOptionalKey(Schema.Array(Schema.String)),
-  claims: Schema.Struct({
-    repository: Schema.OptionFromOptionalKey(Schema.String),
-    workflow_ref: Schema.OptionFromOptionalKey(Schema.Struct({ file: Schema.String })),
-    environment: Schema.OptionFromOptionalKey(Schema.String),
-  }),
-})));
+const TrustConfigs = Schema.fromJsonString(
+  Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      type: Schema.String,
+      permissions: Schema.OptionFromOptionalKey(Schema.Array(Schema.String)),
+      claims: Schema.Struct({
+        repository: Schema.OptionFromOptionalKey(Schema.String),
+        workflow_ref: Schema.OptionFromOptionalKey(Schema.Struct({ file: Schema.String })),
+        environment: Schema.OptionFromOptionalKey(Schema.String),
+      }),
+    }),
+  ),
+);
 
 /**
  * The parts of the full package document this module reads. A version published through trusted publishing
@@ -54,14 +58,23 @@ const TrustConfigs = Schema.fromJsonString(Schema.Array(Schema.Struct({
  * effective-modules' packument, 2026-10-26). That this id is the one the trust API lists is my inference: npm
  * documents neither field.
  */
-const Packument = Schema.fromJsonString(Schema.Struct({
-  maintainers: Schema.OptionFromOptionalKey(Schema.Array(Schema.Struct({ name: Schema.String }))),
-  versions: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.Struct({
-    _npmUser: Schema.OptionFromOptionalKey(Schema.Struct({
-      trustedPublisher: Schema.OptionFromOptionalKey(Schema.Struct({ oidcConfigId: Schema.OptionFromOptionalKey(Schema.String) })),
-    })),
-  }))),
-}));
+const Packument = Schema.fromJsonString(
+  Schema.Struct({
+    maintainers: Schema.OptionFromOptionalKey(Schema.Array(Schema.Struct({ name: Schema.String }))),
+    versions: Schema.OptionFromOptionalKey(
+      Schema.Record(
+        Schema.String,
+        Schema.Struct({
+          _npmUser: Schema.OptionFromOptionalKey(
+            Schema.Struct({
+              trustedPublisher: Schema.OptionFromOptionalKey(Schema.Struct({ oidcConfigId: Schema.OptionFromOptionalKey(Schema.String) })),
+            }),
+          ),
+        }),
+      ),
+    ),
+  }),
+);
 type Packument = typeof Packument.Type;
 
 /** npm answers each package's access by name: `public` or `private`. */
@@ -76,11 +89,13 @@ const Whoami = Schema.fromJsonString(Schema.Struct({ username: Schema.String }))
  * The answer to an exchange (https://api-docs.npmjs.com/#tag/OIDC/operation/exchangeOidcToken). `token` is redacted in
  * every error: a decode that fails says which field is wrong, never its value.
  */
-const ExchangedToken = Schema.fromJsonString(Schema.Struct({
-  token_type: Schema.Literal("oidc"),
-  token: Schema.NonEmptyString,
-  expires: Schema.String,
-}));
+const ExchangedToken = Schema.fromJsonString(
+  Schema.Struct({
+    token_type: Schema.Literal("oidc"),
+    token: Schema.NonEmptyString,
+    expires: Schema.String,
+  }),
+);
 
 /**
  * The statuses npm's docs give for an exchange it won't make: the package doesn't exist, or no publisher of it trusts
@@ -93,11 +108,13 @@ const NO_PUBLISHER_STATUSES: ReadonlyArray<number> = [401, 404];
  * DELETE names, and npm's mark of a package unpublished before. npm keeps that package's document with no `versions`
  * and an object at `time.unpublished` (its answer for tinyphp-bootstrap, read 2026-12-10).
  */
-const WriteDocument = Schema.fromJsonString(Schema.Struct({
-  _rev: Schema.NonEmptyString,
-  versions: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.Unknown)),
-  time: Schema.OptionFromOptionalKey(Schema.Struct({ unpublished: Schema.OptionFromOptionalNullOr(Schema.Struct({})) })),
-}));
+const WriteDocument = Schema.fromJsonString(
+  Schema.Struct({
+    _rev: Schema.NonEmptyString,
+    versions: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.Unknown)),
+    time: Schema.OptionFromOptionalKey(Schema.Struct({ unpublished: Schema.OptionFromOptionalNullOr(Schema.Struct({})) })),
+  }),
+);
 
 function unpublishedBefore(document: typeof WriteDocument.Type): boolean {
   const hasVersion = Option.exists(document.versions, (versions) => !Record.isEmptyRecord(versions));
@@ -105,7 +122,9 @@ function unpublishedBefore(document: typeof WriteDocument.Type): boolean {
 }
 
 /** A registry error's text, where npm-registry-fetch reads it for the message npm's CLI prints: `error`, then `message`. */
-const RegistryError = Schema.fromJsonString(Schema.Struct({ error: Schema.OptionFromOptionalKey(Schema.String), message: Schema.OptionFromOptionalKey(Schema.String) }));
+const RegistryError = Schema.fromJsonString(
+  Schema.Struct({ error: Schema.OptionFromOptionalKey(Schema.String), message: Schema.OptionFromOptionalKey(Schema.String) }),
+);
 
 /**
  * How npm refuses an unpublish its policy doesn't allow: E405 whose error reads "You can no longer unpublish this
@@ -138,7 +157,11 @@ function policyRefusal(answer: RegistryAnswer): Option.Option<ReadonlyArray<stri
       if (start < 0) return [];
       // The criteria run to the first blank line, separated by commas.
       const [listed = ""] = text.slice(start + FAILED_CRITERIA.length).split(/\r?\n\s*\r?\n/);
-      return listed.split(/[,\r\n]/).map((criterion) => criterion.trim()).filter((criterion) => CRITERION.test(criterion)).slice(0, MOST_CRITERIA);
+      return listed
+        .split(/[,\r\n]/)
+        .map((criterion) => criterion.trim())
+        .filter((criterion) => CRITERION.test(criterion))
+        .slice(0, MOST_CRITERIA);
     }),
   );
 }
@@ -166,7 +189,10 @@ function refusesToken(answer: RegistryAnswer): boolean {
 
 /** `@scope/name` → `@scope%2fname`, as npm-package-arg's `escapedName`, with every part encoded. */
 function escapedName(packageName: string): string {
-  return packageName.split("/").map((part) => part.startsWith("@") ? `@${encodeURIComponent(part.slice(1))}` : encodeURIComponent(part)).join("%2f");
+  return packageName
+    .split("/")
+    .map((part) => (part.startsWith("@") ? `@${encodeURIComponent(part.slice(1))}` : encodeURIComponent(part)))
+    .join("%2f");
 }
 
 function succeeded(answer: RegistryAnswer): boolean {
@@ -184,7 +210,7 @@ const securityKeyPage = (answer: RegistryAnswer): Option.Option<typeof SecurityK
 function trustConfigFieldNames(text: string): ReadonlyArray<string> {
   const maybeConfigs = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(Schema.Unknown)))(text);
   const configs = Option.getOrElse(maybeConfigs, () => []);
-  return [...new Set(configs.flatMap((config) => Predicate.isObject(config) ? Object.keys(config) : []))].sort();
+  return [...new Set(configs.flatMap((config) => (Predicate.isObject(config) ? Object.keys(config) : [])))].sort();
 }
 
 class NpmRegistryImpl implements INpmRegistry {
@@ -198,10 +224,11 @@ class NpmRegistryImpl implements INpmRegistry {
     const operation = `unpublish ${input.packageName}`;
     const url = yield* this.packageUrl(operation, input.packageName);
     // libnpmpublish's unpublish: both requests carry the account and, after npm's page, its one-time result.
-    const read = yield* this.sendWrite(operation, pipe(
-      HttpClientRequest.get(`${url}?write=true`),
-      HttpClientRequest.setHeader("accept", "application/json"),
-    ), input);
+    const read = yield* this.sendWrite(
+      operation,
+      pipe(HttpClientRequest.get(`${url}?write=true`), HttpClientRequest.setHeader("accept", "application/json")),
+      input,
+    );
     if (read.status === "secondFactorRequired") return read;
     if (read.value.status === 404) return { status: "done", value: { status: "missing" } };
     if (read.value.status !== 200) return yield* this.unexpected(operation, read.value);
@@ -231,10 +258,9 @@ class NpmRegistryImpl implements INpmRegistry {
     return username;
   }
 
-  *publishPlaceholder(input: WriteAsAccount & { readonly version: string; readonly description: string; readonly access: PackageAccess }): Effect.fn.Return<
-    WriteAnswer<"published">,
-    RegistryRequestFailed
-  > {
+  *publishPlaceholder(
+    input: WriteAsAccount & { readonly version: string; readonly description: string; readonly access: PackageAccess },
+  ): Effect.fn.Return<WriteAnswer<"published">, RegistryRequestFailed> {
     const { packageName: name, version, description } = input;
     const operation = `publish ${name}@${version}`;
     const manifest = { name, version, description };
@@ -278,30 +304,31 @@ class NpmRegistryImpl implements INpmRegistry {
       const maybeNamed = Option.all({ repository: Option.flatMap(config.claims.repository, repositoryNameOf), workflow: config.claims.workflow_ref });
       if (config.type !== "github" || Option.isNone(maybeNamed)) return [];
       const { repository, workflow } = maybeNamed.value;
-      return [{
-        id: config.id,
-        claims: { provider: "github", repository, workflowFile: workflow.file, ...Record.getSomes({ environment: config.claims.environment }) },
-        status: published.has(config.id) ? "validated" : "unvalidated",
-      }];
+      return [
+        {
+          id: config.id,
+          claims: { provider: "github", repository, workflowFile: workflow.file, ...Record.getSomes({ environment: config.claims.environment }) },
+          status: published.has(config.id) ? "validated" : "unvalidated",
+        },
+      ];
     });
   }
 
-  *addTrustedPublisher(input: WriteAsAccount & { readonly claims: TrustedPublisherClaims }): Effect.fn.Return<
-    WriteAnswer<"added">,
-    RegistryRequestFailed
-  > {
+  *addTrustedPublisher(input: WriteAsAccount & { readonly claims: TrustedPublisherClaims }): Effect.fn.Return<WriteAnswer<"added">, RegistryRequestFailed> {
     const operation = `add a trusted publisher to ${input.packageName}`;
     const { repository, workflowFile } = input.claims;
     // The body `npm trust github` sends: an array of one configuration.
-    const body = [{
-      type: "github",
-      claims: {
-        repository: `${repository.owner}/${repository.name}`,
-        workflow_ref: { file: workflowFile },
-        ...Record.getSomes({ environment: Option.fromUndefinedOr(input.claims.environment) }),
+    const body = [
+      {
+        type: "github",
+        claims: {
+          repository: `${repository.owner}/${repository.name}`,
+          workflow_ref: { file: workflowFile },
+          ...Record.getSomes({ environment: Option.fromUndefinedOr(input.claims.environment) }),
+        },
+        permissions: [PUBLISH_PERMISSION],
       },
-      permissions: [PUBLISH_PERMISSION],
-    }];
+    ];
     const request = HttpClientRequest.bodyJsonUnsafe(HttpClientRequest.post(yield* this.trustUrl(operation, input.packageName)), body);
     const answer = yield* this.sendWrite(operation, request, input);
     if (answer.status === "secondFactorRequired") return answer;
@@ -309,10 +336,7 @@ class NpmRegistryImpl implements INpmRegistry {
     return { status: "done", value: "added" };
   }
 
-  *hasTrustedPublisher(input: WriteAsAccount & { readonly claims: TrustedPublisherClaims }): Effect.fn.Return<
-    WriteAnswer<boolean>,
-    RegistryRequestFailed
-  > {
+  *hasTrustedPublisher(input: WriteAsAccount & { readonly claims: TrustedPublisherClaims }): Effect.fn.Return<WriteAnswer<boolean>, RegistryRequestFailed> {
     const operation = `verify the trusted publisher of ${input.packageName}`;
     const request = HttpClientRequest.get(yield* this.trustUrl(operation, input.packageName));
     const answer = yield* this.sendWrite(operation, request, input);
@@ -321,12 +345,17 @@ class NpmRegistryImpl implements INpmRegistry {
     const configs = yield* this.decode(operation, TrustConfigs, answer.value);
     const { repository, workflowFile } = input.claims;
     const maybeEnvironment = Option.fromUndefinedOr(input.claims.environment);
-    return { status: "done", value: configs.some(({ type, claims, permissions }) =>
-      type === "github" &&
-      Option.exists(claims.repository, (name) => name.toLowerCase() === `${repository.owner}/${repository.name}`.toLowerCase()) &&
-      Option.exists(claims.workflow_ref, ({ file }) => file === workflowFile) &&
-      Equal.equals(claims.environment, maybeEnvironment) &&
-      Option.exists(permissions, (granted) => granted.includes(PUBLISH_PERMISSION))) };
+    return {
+      status: "done",
+      value: configs.some(
+        ({ type, claims, permissions }) =>
+          type === "github" &&
+          Option.exists(claims.repository, (name) => name.toLowerCase() === `${repository.owner}/${repository.name}`.toLowerCase()) &&
+          Option.exists(claims.workflow_ref, ({ file }) => file === workflowFile) &&
+          Equal.equals(claims.environment, maybeEnvironment) &&
+          Option.exists(permissions, (granted) => granted.includes(PUBLISH_PERMISSION)),
+      ),
+    };
   }
 
   *removeTrustedPublisher(input: WriteAsAccount & { readonly id: string }): Effect.fn.Return<WriteAnswer<boolean>, RegistryRequestFailed> {
@@ -342,10 +371,13 @@ class NpmRegistryImpl implements INpmRegistry {
   *exchangeIdToken(input: { readonly packageName: string; readonly idToken: string }): Effect.fn.Return<ExchangeAnswer, RegistryRequestFailed> {
     const operation = `exchange the job's ID token for ${input.packageName}`;
     // npm's oidc.js: POST with the ID token as the bearer, and no body.
-    const answer = yield* this.send(operation, pipe(
-      HttpClientRequest.post(yield* this.urlOf({ operation, packageName: input.packageName, before: "-/npm/v1/oidc/token/exchange/package/", after: "" })),
-      HttpClientRequest.bearerToken(input.idToken),
-    ));
+    const answer = yield* this.send(
+      operation,
+      pipe(
+        HttpClientRequest.post(yield* this.urlOf({ operation, packageName: input.packageName, before: "-/npm/v1/oidc/token/exchange/package/", after: "" })),
+        HttpClientRequest.bearerToken(input.idToken),
+      ),
+    );
     if (NO_PUBLISHER_STATUSES.includes(answer.status)) return { status: "noPublisher", httpStatus: answer.status };
     if (answer.status !== 201 && answer.status !== 200) return yield* registryFailure(operation, `it answered ${answer.status}`);
     const decoded = yield* pipe(
@@ -360,7 +392,11 @@ class NpmRegistryImpl implements INpmRegistry {
 
   *access(input: AsAccount): Effect.fn.Return<PackageAccess, RegistryRequestFailed> {
     const operation = `read the access of ${input.packageName}`;
-    const answer = yield* this.sendAs(operation, HttpClientRequest.get(yield* this.urlOf({ operation, packageName: input.packageName, before: "-/package/", after: "/visibility" })), input.account);
+    const answer = yield* this.sendAs(
+      operation,
+      HttpClientRequest.get(yield* this.urlOf({ operation, packageName: input.packageName, before: "-/package/", after: "/visibility" })),
+      input.account,
+    );
     if (answer.status !== 200) return yield* this.unexpected(operation, answer);
     const visibility = yield* this.decode(operation, PackageVisibility, answer);
     return Option.contains(Record.get(visibility, input.packageName), "public") ? "public" : "restricted";
@@ -380,7 +416,11 @@ class NpmRegistryImpl implements INpmRegistry {
 
   *packagesOf(input: { readonly organization: string; readonly account: Account }): Effect.fn.Return<ReadonlyArray<string>, RegistryRequestFailed> {
     const operation = `list the packages of the npm organization ${input.organization}`;
-    const answer = yield* this.sendAs(operation, HttpClientRequest.get(`${this.registryUrl}/-/org/${encodeURIComponent(input.organization)}/package`), input.account);
+    const answer = yield* this.sendAs(
+      operation,
+      HttpClientRequest.get(`${this.registryUrl}/-/org/${encodeURIComponent(input.organization)}/package`),
+      input.account,
+    );
     if (answer.status !== 200) return yield* this.unexpected(operation, answer);
     return Object.keys(yield* this.decode(operation, PackageNames, answer)).sort();
   }
@@ -388,15 +428,24 @@ class NpmRegistryImpl implements INpmRegistry {
   *writablePackagesOf(input: { readonly username: string; readonly account: Account }): Effect.fn.Return<ReadonlyArray<string>, RegistryRequestFailed> {
     const operation = "list the account's packages";
     // libnpmaccess's getPackages for a person: each package's name with the account's permission on it.
-    const answer = yield* this.sendAs(operation, HttpClientRequest.get(`${this.registryUrl}/-/user/${encodeURIComponent(input.username)}/package`), input.account);
+    const answer = yield* this.sendAs(
+      operation,
+      HttpClientRequest.get(`${this.registryUrl}/-/user/${encodeURIComponent(input.username)}/package`),
+      input.account,
+    );
     if (answer.status !== 200) return yield* this.unexpected(operation, answer);
     const permissions = yield* this.decode(operation, PackageNames, answer);
-    return Object.entries(permissions).flatMap(([name, permission]) => typeof permission === "string" && permission.includes("write") ? [name] : []).sort();
+    return Object.entries(permissions)
+      .flatMap(([name, permission]) => (typeof permission === "string" && permission.includes("write") ? [name] : []))
+      .sort();
   }
 
   *askForSecurityKey(input: AsAccount): Effect.fn.Return<WriteAnswer<"notAsked">, RegistryRequestFailed> {
     const operation = `ask npm for the security key of ${input.packageName}`;
-    const answer = yield* this.sendWrite(operation, HttpClientRequest.get(yield* this.trustUrl(operation, input.packageName)), { ...input, maybeOtp: Option.none() });
+    const answer = yield* this.sendWrite(operation, HttpClientRequest.get(yield* this.trustUrl(operation, input.packageName)), {
+      ...input,
+      maybeOtp: Option.none(),
+    });
     if (answer.status === "secondFactorRequired") return answer;
     if (answer.value.status !== 200) return yield* this.unexpectedTrustAnswer(operation, answer.value);
     return { status: "done", value: "notAsked" };
@@ -404,7 +453,11 @@ class NpmRegistryImpl implements INpmRegistry {
 
   *organizationExists(input: { readonly organization: string; readonly account: Account }): Effect.fn.Return<boolean, RegistryRequestFailed> {
     const operation = `check whether the npm organization ${input.organization} exists`;
-    const answer = yield* this.sendAs(operation, HttpClientRequest.get(`${this.registryUrl}/-/org/${encodeURIComponent(input.organization)}/user`), input.account);
+    const answer = yield* this.sendAs(
+      operation,
+      HttpClientRequest.get(`${this.registryUrl}/-/org/${encodeURIComponent(input.organization)}/user`),
+      input.account,
+    );
     if (answer.status === 200) return true;
     if (answer.status === 404) return false;
     return yield* this.unexpected(operation, answer);
@@ -427,7 +480,12 @@ class NpmRegistryImpl implements INpmRegistry {
    * A URL of one package. Refuses a name npm gives none, whoever calls: `.` and `..` are read as steps in a path even
    * percent-encoded, so no encoding makes every name safe to put in a URL.
    */
-  private *urlOf(input: { readonly operation: string; readonly packageName: string; readonly before: string; readonly after: string }): Effect.fn.Return<string, RegistryRequestFailed> {
+  private *urlOf(input: {
+    readonly operation: string;
+    readonly packageName: string;
+    readonly before: string;
+    readonly after: string;
+  }): Effect.fn.Return<string, RegistryRequestFailed> {
     const { operation, packageName, before, after } = input;
     if (!isPackageName(packageName)) return yield* registryFailure(operation, "that isn't a name npm gives a package");
     return `${this.registryUrl}/${before}${escapedName(packageName)}${after}`;
@@ -443,10 +501,10 @@ class NpmRegistryImpl implements INpmRegistry {
 
   /** The full package document, or none when the package does not exist. */
   private *packument(operation: string, packageName: string): Effect.fn.Return<Option.Option<Packument>, RegistryRequestFailed> {
-    const answer = yield* this.send(operation, pipe(
-      HttpClientRequest.get(yield* this.packageUrl(operation, packageName)),
-      HttpClientRequest.setHeader("accept", "application/json"),
-    ));
+    const answer = yield* this.send(
+      operation,
+      pipe(HttpClientRequest.get(yield* this.packageUrl(operation, packageName)), HttpClientRequest.setHeader("accept", "application/json")),
+    );
     if (answer.status === 404) return Option.none();
     if (answer.status !== 200) return yield* this.unexpected(operation, answer);
     return Option.some(yield* this.decode(operation, Packument, answer));
@@ -455,12 +513,23 @@ class NpmRegistryImpl implements INpmRegistry {
   /** The ids of the trust configurations that published some version of the package. */
   private *publishingConfigurations(packageName: string): Effect.fn.Return<ReadonlySet<string>, RegistryRequestFailed> {
     const maybePackument = yield* this.packument(`read which publishers published ${packageName}`, packageName);
-    const versions = Object.values(Option.getOrElse(Option.flatMap(maybePackument, ({ versions }) => versions), () => ({})));
-    return new Set(Arr.getSomes(versions.map(({ _npmUser }) => pipe(
-      _npmUser,
-      Option.flatMap(({ trustedPublisher }) => trustedPublisher),
-      Option.flatMap(({ oidcConfigId }) => oidcConfigId),
-    ))));
+    const versions = Object.values(
+      Option.getOrElse(
+        Option.flatMap(maybePackument, ({ versions }) => versions),
+        () => ({}),
+      ),
+    );
+    return new Set(
+      Arr.getSomes(
+        versions.map(({ _npmUser }) =>
+          pipe(
+            _npmUser,
+            Option.flatMap(({ trustedPublisher }) => trustedPublisher),
+            Option.flatMap(({ oidcConfigId }) => oidcConfigId),
+          ),
+        ),
+      ),
+    );
   }
 
   /**
@@ -473,10 +542,7 @@ class NpmRegistryImpl implements INpmRegistry {
 
   /** Authenticates a request as the account. `npm-auth-type: web` is what npm's CLI sends (npm-registry-fetch `getHeaders`). */
   private authenticated(request: HttpClientRequest.HttpClientRequest, account: Account): HttpClientRequest.HttpClientRequest {
-    return pipe(
-      HttpClientRequest.bearerToken(request, account.token),
-      HttpClientRequest.setHeader("npm-auth-type", "web"),
-    );
+    return pipe(HttpClientRequest.bearerToken(request, account.token), HttpClientRequest.setHeader("npm-auth-type", "web"));
   }
 
   /**
@@ -497,7 +563,8 @@ class NpmRegistryImpl implements INpmRegistry {
   /** Sends a request as the account. npm refusing the account's token fails it, whatever was asked. */
   private *sendAs(operation: string, request: HttpClientRequest.HttpClientRequest, account: Account): Effect.fn.Return<RegistryAnswer, RegistryRequestFailed> {
     const answer = yield* this.send(operation, this.authenticated(request, account));
-    if (refusesToken(answer)) return yield* new RegistryRequestFailed({ operation, detail: `it answered ${answer.status}: npm no longer accepts the sign-in`, signInExpired: true });
+    if (refusesToken(answer))
+      return yield* new RegistryRequestFailed({ operation, detail: `it answered ${answer.status}: npm no longer accepts the sign-in`, signInExpired: true });
     return answer;
   }
 
@@ -530,9 +597,12 @@ class NpmRegistryImpl implements INpmRegistry {
 /** The registry at `registryUrl`, over `fetch`, which is all a Convex component's runtime offers. */
 export function npmRegistryLayer(registryUrl: string): Layer.Layer<NpmRegistry> {
   return pipe(
-    Layer.effect(NpmRegistry, Effect.gen(function* () {
-      return new NpmRegistryImpl(yield* HttpClient.HttpClient, registryUrl.replace(/\/+$/, ""));
-    })),
+    Layer.effect(
+      NpmRegistry,
+      Effect.gen(function* () {
+        return new NpmRegistryImpl(yield* HttpClient.HttpClient, registryUrl.replace(/\/+$/, ""));
+      }),
+    ),
     Layer.provide(FetchHttpClient.layer),
   );
 }

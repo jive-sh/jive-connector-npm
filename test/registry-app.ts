@@ -13,7 +13,9 @@ const CONVEX = resolve(ROOT, "node_modules/convex/bin/main.js");
 
 /** Runs the Convex CLI in the app, and only ever against its local backend: no `CONVEX_*` variable reaches it but this one. */
 export async function convex(args: ReadonlyArray<string>) {
-  const env = Object.fromEntries(Object.entries(Record.getSomes(Record.map(process.env, Option.fromUndefinedOr))).filter(([name]) => !name.startsWith("CONVEX_")));
+  const env = Object.fromEntries(
+    Object.entries(Record.getSomes(Record.map(process.env, Option.fromUndefinedOr))).filter(([name]) => !name.startsWith("CONVEX_")),
+  );
   // Async, never spawnSync: the fake registry is served by this process, which must keep answering meanwhile.
   const child = Bun.spawn(["node", CONVEX, ...args], { cwd: APP, env: { ...env, CONVEX_AGENT_MODE: "anonymous" }, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);

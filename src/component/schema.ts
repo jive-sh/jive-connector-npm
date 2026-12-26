@@ -22,7 +22,9 @@ export default defineSchema({
     trustedPublishers: v.array(v.object({ environment: v.string(), registeredAt: v.number() })),
     verifiedPublishers: v.optional(v.array(verifiedPublisher)),
     lastProvisionedAt: v.number(),
-  }).index("by_package_name", ["packageName"]).index("by_code_repository", ["codeRepositoryId"]),
+  })
+    .index("by_package_name", ["packageName"])
+    .index("by_code_repository", ["codeRepositoryId"]),
 
   /**
    * At most one provisioning of a package at a time: taken in a mutation, so Convex's serializable transactions let
@@ -51,11 +53,15 @@ export default defineSchema({
     organization: v.string(),
     passkeyId: v.optional(v.string()),
     signerHandle: v.optional(v.string()),
-    verifiedConnections: v.optional(v.array(v.object({
-      connection: v.string(),
-      passkeyId: v.string(),
-      verifiedAt: v.number(),
-    }))),
+    verifiedConnections: v.optional(
+      v.array(
+        v.object({
+          connection: v.string(),
+          passkeyId: v.string(),
+          verifiedAt: v.number(),
+        }),
+      ),
+    ),
   }).index("by_organization", ["organization"]),
 
   /** npm's page and poll URL for a write waiting on the organization's passkey. One per package. */

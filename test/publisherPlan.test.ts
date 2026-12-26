@@ -31,8 +31,10 @@ describe("planPublisher", () => {
   test("replaces an unvalidated publisher registered too long ago, which npm may have expired", () => {
     const listed: TrustedPublisher = { id: "p1", claims: wanted, status: "unvalidated" };
     const registeredAt = NOW - PENDING_PUBLISHER_WINDOW_MS;
-    expect(planPublisher({ listed: [listed], wanted, maybeRegisteredAt: Option.some(registeredAt), now: NOW }))
-      .toEqual({ action: "register", removeIds: ["p1"] });
+    expect(planPublisher({ listed: [listed], wanted, maybeRegisteredAt: Option.some(registeredAt), now: NOW })).toEqual({
+      action: "register",
+      removeIds: ["p1"],
+    });
   });
 
   test("replaces an unvalidated publisher Jive has no record of registering", () => {

@@ -17,7 +17,11 @@ export const pageWith = (context: Readonly<Record<string, unknown>>): string =>
 /** What the page asks a security key for: one of the account's `keys`. */
 export const asking = (rpId: string, keys: ReadonlyArray<string>) => ({
   publicKeyCredentialRequestOptions: {
-    challenge: CHALLENGE, rpId, timeout: 60000, userVerification: "preferred", allowCredentials: keys.map((id) => ({ type: "public-key", id })),
+    challenge: CHALLENGE,
+    rpId,
+    timeout: 60000,
+    userVerification: "preferred",
+    allowCredentials: keys.map((id) => ({ type: "public-key", id })),
   },
 });
 
@@ -29,7 +33,10 @@ export const Form = Schema.Struct({
     id: Schema.String,
     rawId: Schema.String,
     response: Schema.Struct({
-      authenticatorData: Schema.String, clientDataJSON: Schema.String, signature: Schema.String, userHandle: Schema.OptionFromNullOr(Schema.String),
+      authenticatorData: Schema.String,
+      clientDataJSON: Schema.String,
+      signature: Schema.String,
+      userHandle: Schema.OptionFromNullOr(Schema.String),
     }),
   }),
 });
@@ -114,7 +121,11 @@ export class Approvals {
   async answer(method: string, { pathname, searchParams }: URL, body: string): Promise<Option.Option<Response>> {
     const maybePage = between(pathname, "/auth/cli/", "");
     if (method === "GET" && Option.isSome(maybePage)) {
-      return Option.some(html(pageWith({ ...asking(NPM_RP_ID, [this.passkey.credentialId]), action: `/login/security-key/${maybePage.value}`, isNewPublishAuthEscalation: true })));
+      return Option.some(
+        html(
+          pageWith({ ...asking(NPM_RP_ID, [this.passkey.credentialId]), action: `/login/security-key/${maybePage.value}`, isNewPublishAuthEscalation: true }),
+        ),
+      );
     }
     const maybeForm = between(pathname, "/login/security-key/", "");
     if (method === "POST" && Option.isSome(maybeForm)) {
@@ -123,9 +134,11 @@ export class Approvals {
       return Option.some(json({ ok: true }));
     }
     if (pathname !== "/-/v1/done") return Option.none();
-    return Option.some(pipe(
-      Option.filter(Option.fromNullOr(searchParams.get("authId")), (id) => this.approved.has(id)),
-      Option.match({ onNone: () => empty(202), onSome: (id) => json({ token: `otp-${id}` }) }),
-    ));
+    return Option.some(
+      pipe(
+        Option.filter(Option.fromNullOr(searchParams.get("authId")), (id) => this.approved.has(id)),
+        Option.match({ onNone: () => empty(202), onSome: (id) => json({ token: `otp-${id}` }) }),
+      ),
+    );
   }
 }

@@ -28,8 +28,10 @@ const PACKAGE = "@acme/site";
 type Answer = () => Response;
 
 /** npm's page as its CLI's browser approval serves it, asking for one of the account's `keys`. */
-const securityKeyPage = (keys: ReadonlyArray<string>): Answer => () =>
-  html(pageWith({ ...asking(NPM_RP_ID, keys), action: "/login/security-key/1", isNewPublishAuthEscalation: true }));
+const securityKeyPage =
+  (keys: ReadonlyArray<string>): Answer =>
+  () =>
+    html(pageWith({ ...asking(NPM_RP_ID, keys), action: "/login/security-key/1", isNewPublishAuthEscalation: true }));
 
 interface Npm {
   /** npm's answer to every call that acts as the account, when it isn't the usual one. */
@@ -52,27 +54,31 @@ let npm = USUAL;
 let submitted = 0;
 let requests: Array<string> = [];
 
-const serve = () => Bun.serve({
-  hostname: "127.0.0.1",
-  port: 0,
-  fetch: (request) => {
-    const { pathname, origin } = new URL(request.url);
-    requests.push(`${request.method} ${pathname}`);
-    if (pathname === "/auth/cli/1") return npm.page();
-    if (pathname === "/login/security-key/1") { submitted += 1; return json({ ok: true }); }
-    if (pathname === "/-/v1/done") return npm.approves && submitted > 0 ? json({ token: "one-time-result" }) : empty(202);
-    // Anyone may read a package's document, so this one read carries no token.
-    if (pathname === "/@acme%2fsite") return json({ name: PACKAGE, maintainers: [{ name: "acme-bot" }], versions: {} });
-    if (Option.isSome(npm.maybeEveryCall)) return npm.maybeEveryCall.value();
-    if (pathname === "/-/whoami") return json({ username: "acme-bot" });
-    if (pathname === "/-/user/acme-bot/package") return json(npm.packages);
-    if (pathname === "/-/package/@acme%2fsite/trust") {
-      return npm.challenges ? json({ authUrl: `${origin}/auth/cli/1`, doneUrl: `${origin}/-/v1/done?authId=1` }, 401) : json([]);
-    }
-    if (pathname === "/-/package/@acme%2fsite/visibility") return json({ [PACKAGE]: "public" });
-    return new Response("no", { status: 404 });
-  },
-});
+const serve = () =>
+  Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: (request) => {
+      const { pathname, origin } = new URL(request.url);
+      requests.push(`${request.method} ${pathname}`);
+      if (pathname === "/auth/cli/1") return npm.page();
+      if (pathname === "/login/security-key/1") {
+        submitted += 1;
+        return json({ ok: true });
+      }
+      if (pathname === "/-/v1/done") return npm.approves && submitted > 0 ? json({ token: "one-time-result" }) : empty(202);
+      // Anyone may read a package's document, so this one read carries no token.
+      if (pathname === "/@acme%2fsite") return json({ name: PACKAGE, maintainers: [{ name: "acme-bot" }], versions: {} });
+      if (Option.isSome(npm.maybeEveryCall)) return npm.maybeEveryCall.value();
+      if (pathname === "/-/whoami") return json({ username: "acme-bot" });
+      if (pathname === "/-/user/acme-bot/package") return json(npm.packages);
+      if (pathname === "/-/package/@acme%2fsite/trust") {
+        return npm.challenges ? json({ authUrl: `${origin}/auth/cli/1`, doneUrl: `${origin}/-/v1/done?authId=1` }, 401) : json([]);
+      }
+      if (pathname === "/-/package/@acme%2fsite/visibility") return json({ [PACKAGE]: "public" });
+      return new Response("no", { status: 404 });
+    },
+  });
 let server: ReturnType<typeof serve>;
 let t: TestConvex<typeof schema>;
 let passkey: Passkey;
@@ -108,12 +114,18 @@ beforeEach(async () => {
 });
 
 const connect = async (): Promise<string> => {
-  const { connection: id } = Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("connected"), connection: Schema.String }))(await run("connection:connect", {
-    organization: ORGANIZATION, reach: ["*"], requested: EVERY_RESOURCE_TYPE,
-    blob: npmBlob({ token: "npm-session", endable: false, maybeSessionExpiresAt: Option.some(Date.now() + 60 * 60 * 1000), maybePasskeyId: Option.none() }),
-  }));
+  const { connection: id } = Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("connected"), connection: Schema.String }))(
+    await run("connection:connect", {
+      organization: ORGANIZATION,
+      reach: ["*"],
+      requested: EVERY_RESOURCE_TYPE,
+      blob: npmBlob({ token: "npm-session", endable: false, maybeSessionExpiresAt: Option.some(Date.now() + 60 * 60 * 1000), maybePasskeyId: Option.none() }),
+    }),
+  );
   await write("connection:allow", {
-    connection: id, organization: ORGANIZATION, holder: HOLDER,
+    connection: id,
+    organization: ORGANIZATION,
+    holder: HOLDER,
     grants: ["publish", "administer"].map((permission) => ({ resourceType: "package", instance: "*", permission })),
   });
   return id;
@@ -147,14 +159,20 @@ describe("npm's answers and the account's sign-in", () => {
     { name: "a one-time password request", answer: () => json({ error: "This operation requires a one-time password from your authenticator." }, 401) },
     { name: "a one-time password challenge", answer: () => new Response("{}", { status: 401, headers: { "www-authenticate": "OTP" } }) },
     { name: "a refused address", answer: () => new Response("{}", { status: 401, headers: { "www-authenticate": "ipaddress" } }) },
-    { name: "npm's security-key page", answer: () => json({ authUrl: "https://www.npmjs.com/auth/cli/1", doneUrl: "https://registry.npmjs.org/-/v1/done?authId=1" }, 401) },
+    {
+      name: "npm's security-key page",
+      answer: () => json({ authUrl: "https://www.npmjs.com/auth/cli/1", doneUrl: "https://registry.npmjs.org/-/v1/done?authId=1" }, 401),
+    },
     { name: "a missing permission", answer: () => json({ error: "Forbidden" }, 403) },
     { name: "a rate limit", answer: () => json({ error: "Too Many Requests" }, 429) },
     { name: "an outage", answer: () => json({ error: "Service Unavailable" }, 503) },
   ])("$name leaves the sign-in as it was", async ({ answer }) => {
     const id = await connect();
     npm = { ...USUAL, maybeEveryCall: Option.some(answer) };
-    await readPackage(id).then(() => {}, () => {});
+    await readPackage(id).then(
+      () => {},
+      () => {},
+    );
     expect(await listed()).toMatchObject({ status: INCOMPLETE });
   });
 });
@@ -163,7 +181,9 @@ describe("the organization's passkey as the account's security key", () => {
   test("npm approving the page the passkey answered completes the setup, and changes nothing at npm", async () => {
     const id = await connect();
     await giveSigner();
-    expect(await listed()).toMatchObject({ setup: [{ step: "passkey", rpId: NPM_RP_ID, url: "https://www.npmjs.com/settings/acme-bot/tfa", signerConfigured: true }] });
+    expect(await listed()).toMatchObject({
+      setup: [{ step: "passkey", rpId: NPM_RP_ID, url: "https://www.npmjs.com/settings/acme-bot/tfa", signerConfigured: true }],
+    });
     expect(await complete(id)).toMatchObject({ status: "completed" });
     expect(await listed()).toMatchObject({ status: { _tag: "Connected" }, setup: [{ completedAt: expect.any(Number) }] });
     expect(passkey.asked).toEqual([{ key: "npm-connector-key", rpId: NPM_RP_ID, maybeCredentialId: Option.none(), byteLength: 69 }]);
@@ -176,7 +196,11 @@ describe("the organization's passkey as the account's security key", () => {
     { name: "npm never confirms the key", answers: { ...USUAL, approves: false }, signatures: 1 },
     { name: "npm doesn't ask for a key", answers: { ...USUAL, challenges: false }, signatures: 0 },
     { name: "the account may write no package", answers: { ...USUAL, packages: { "@acme/read-only": "read" } }, signatures: 0 },
-    { name: "a bot check stands in front of npm's page", answers: { ...USUAL, page: () => new Response("<title>Just a moment...</title>", { status: 403, headers: { "cf-mitigated": "challenge" } }) }, signatures: 0 },
+    {
+      name: "a bot check stands in front of npm's page",
+      answers: { ...USUAL, page: () => new Response("<title>Just a moment...</title>", { status: 403, headers: { "cf-mitigated": "challenge" } }) },
+      signatures: 0,
+    },
   ])("stays incomplete, with a reason, when $name", async ({ answers, signatures }) => {
     const id = await connect();
     await giveSigner();

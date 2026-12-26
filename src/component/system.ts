@@ -2,7 +2,15 @@ import { PASSKEY_STEP, passkeyAccepted, submitOrgPasskey, type SubmitOrgPasskeyR
 import { npmRegistryUrl } from "./npm/registryUrl";
 import { endWebSession, pollWebApproval, webApprovalOf } from "./npm/webLogin";
 import { Array as Arr, Data, Effect, Option, Record, pipe } from "effect";
-import { signInExpired, type ConnectorSystem, type SetupStep, type SystemCall, type SystemCtx, type SystemError, type SystemFailure } from "jive-abstract-connector";
+import {
+  signInExpired,
+  type ConnectorSystem,
+  type SetupStep,
+  type SystemCall,
+  type SystemCtx,
+  type SystemError,
+  type SystemFailure,
+} from "jive-abstract-connector";
 import type { packageRegistry } from "jive-resource-provider-package-registry";
 import { npmBlob, parseNpmBlob } from "../blob";
 import { npmIdentity } from "../identity";
@@ -45,15 +53,12 @@ const CREATE_ORGANIZATION_URL = "https://www.npmjs.com/org/create";
 
 const failure = (message: string): SystemFailure => ({ _tag: "SystemFailure", message, maybeCode: Option.none() });
 
-
 /** Runs a program against the configured registry. */
-const onRegistry = <A, E>(program: Effect.Effect<A, E, NpmRegistry>): Effect.Effect<A, E> =>
-  Effect.provide(program, npmRegistryLayer(npmRegistryUrl()));
+const onRegistry = <A, E>(program: Effect.Effect<A, E, NpmRegistry>): Effect.Effect<A, E> => Effect.provide(program, npmRegistryLayer(npmRegistryUrl()));
 
 /** Runs a connection's program against the registry, its failures as a system's: npm refusing the token is an expired sign-in. */
 const onNpm = <A, E extends { readonly message: string }>(program: Effect.Effect<A, E, NpmRegistry>): Effect.Effect<A, SystemError> =>
-  Effect.mapError(onRegistry(program), (error) =>
-    error instanceof RegistryRequestFailed && error.signInExpired ? signInExpired : failure(error.message));
+  Effect.mapError(onRegistry(program), (error) => (error instanceof RegistryRequestFailed && error.signInExpired ? signInExpired : failure(error.message)));
 
 /** Runs a component's own function from Effect. */
 const run = <A>(call: () => Promise<A>): Effect.Effect<A, SystemFailure> =>
@@ -95,7 +100,10 @@ const passkeyIdOf = (call: ResourceCall): Effect.Effect<Option.Option<string>, S
     : maybeFound(() => call.ctx.runQuery(internal.passkeyReference.forOrganization, { organization: call.caller.organization }));
 
 /** Answers one of npm's security-key pages with the organization's passkey, or says why it couldn't. */
-const answerPage = (ctx: SystemCtx, { organization, pageUrl, token }: { readonly organization: string; readonly pageUrl: string; readonly token: NpmToken }): Effect.Effect<SubmitOrgPasskeyResult> =>
+const answerPage = (
+  ctx: SystemCtx,
+  { organization, pageUrl, token }: { readonly organization: string; readonly pageUrl: string; readonly token: NpmToken },
+): Effect.Effect<SubmitOrgPasskeyResult> =>
   Effect.orElseSucceed(
     run(() => submitOrgPasskey(ctx, { organization, pageUrl, maybeCredentialId: token.maybePasskeyId })),
     () => ({ submitted: false, reason: "the organization's passkey could not answer npm" }),
@@ -107,23 +115,27 @@ const answerPage = (ctx: SystemCtx, { organization, pageUrl, token }: { readonly
  * through its second-factor prompt). The passkey answers that page as it would before a real write, and only npm's
  * "approved" passes. Nothing is changed: the one-time result npm gives is never used.
  */
-const provePasskey = ({ ctx, token, connection, organization, account }: Parameters<SetupStep<NpmToken>["prove"]>[0]) => Effect.gen(function* () {
-  const npm = yield* NpmRegistry;
-  const maybePackage = Arr.head(yield* npm.writablePackagesOf({ username: account.name, account: token }));
-  if (Option.isNone(maybePackage)) {
-    return yield* Effect.fail(failure(`${account.name} has no npm package yet, and npm asks for a security key only on one. The key is checked when Jive creates the first`));
-  }
-  const page = yield* npm.askForSecurityKey({ packageName: maybePackage.value, account: token });
-  if (page.status !== "secondFactorRequired") return yield* Effect.fail(failure("npm didn't ask for a security key, so it can't show whether this one was added. Try again in a few minutes"));
-  const maybeApproval = webApprovalOf(page.pageUrl, page.resultUrl, npmRegistryUrl());
-  if (Option.isNone(maybeApproval)) return yield* Effect.fail(failure("npm returned an approval page this connector doesn't answer"));
-  const accepted = maybeApproval.value;
-  const signed = yield* answerPage(ctx, { organization, pageUrl: accepted.page, token });
-  if (!signed.submitted) return yield* Effect.fail(failure(`npm didn't accept the key: ${signed.reason}`));
-  const polled = yield* run(() => pollWebApproval(accepted.poll, npmRegistryUrl()));
-  if (polled.status !== "approved") return yield* Effect.fail(failure("npm hasn't confirmed the key"));
-  yield* run(() => passkeyAccepted(ctx, { organization, connection, credentialId: signed.credentialId }));
-});
+const provePasskey = ({ ctx, token, connection, organization, account }: Parameters<SetupStep<NpmToken>["prove"]>[0]) =>
+  Effect.gen(function* () {
+    const npm = yield* NpmRegistry;
+    const maybePackage = Arr.head(yield* npm.writablePackagesOf({ username: account.name, account: token }));
+    if (Option.isNone(maybePackage)) {
+      return yield* Effect.fail(
+        failure(`${account.name} has no npm package yet, and npm asks for a security key only on one. The key is checked when Jive creates the first`),
+      );
+    }
+    const page = yield* npm.askForSecurityKey({ packageName: maybePackage.value, account: token });
+    if (page.status !== "secondFactorRequired")
+      return yield* Effect.fail(failure("npm didn't ask for a security key, so it can't show whether this one was added. Try again in a few minutes"));
+    const maybeApproval = webApprovalOf(page.pageUrl, page.resultUrl, npmRegistryUrl());
+    if (Option.isNone(maybeApproval)) return yield* Effect.fail(failure("npm returned an approval page this connector doesn't answer"));
+    const accepted = maybeApproval.value;
+    const signed = yield* answerPage(ctx, { organization, pageUrl: accepted.page, token });
+    if (!signed.submitted) return yield* Effect.fail(failure(`npm didn't accept the key: ${signed.reason}`));
+    const polled = yield* run(() => pollWebApproval(accepted.poll, npmRegistryUrl()));
+    if (polled.status !== "approved") return yield* Effect.fail(failure("npm hasn't confirmed the key"));
+    yield* run(() => passkeyAccepted(ctx, { organization, connection, credentialId: signed.credentialId }));
+  });
 
 /** The person adds the organization's passkey as a security key of the npm account, on npm's own two-factor page. */
 const passkeyStep: SetupStep<NpmToken> = {
@@ -180,15 +192,17 @@ const approveWithPasskey = (
     const maybeApproval = webApprovalOf(page.pageUrl, page.resultUrl, npmRegistryUrl());
     if (Option.isSome(maybeApproval)) {
       const accepted = maybeApproval.value;
-      yield* run(() => call.ctx.runMutation(internal.resource.rememberPasskeyApproval, {
-        packageName,
-        pageUrl: accepted.page,
-        pollUrl: accepted.poll,
-        reason: approval.reason,
-        rpId: NPM_RP_ID,
-        write,
-        ...Record.getSomes({ passkeyId: maybePasskeyId }),
-      }));
+      yield* run(() =>
+        call.ctx.runMutation(internal.resource.rememberPasskeyApproval, {
+          packageName,
+          pageUrl: accepted.page,
+          pollUrl: accepted.poll,
+          reason: approval.reason,
+          rpId: NPM_RP_ID,
+          write,
+          ...Record.getSomes({ passkeyId: maybePasskeyId }),
+        }),
+      );
     }
     return approval;
   });
@@ -205,11 +219,7 @@ const Resumed = Data.taggedEnum<Resumed>();
  * An approval the previous call left open for this write: still waiting, a one-time result to retry with, or nothing.
  * A pending approval for the other write is left in place.
  */
-const resumePasskey = (
-  call: ResourceCall,
-  packageName: string,
-  write: PasskeyWrite,
-): Effect.Effect<Resumed, SystemFailure> =>
+const resumePasskey = (call: ResourceCall, packageName: string, write: PasskeyWrite): Effect.Effect<Resumed, SystemFailure> =>
   Effect.gen(function* () {
     const maybePending = yield* maybeFound(() => call.ctx.runQuery(internal.resource.passkeyApprovalFor, { packageName }));
     if (Option.isNone(maybePending) || maybePending.value.write !== write) return Resumed.Ready({ maybeOtp: Option.none() });
@@ -221,13 +231,15 @@ const resumePasskey = (
     if (polled.status === "pending") {
       const maybeNoted = Option.fromUndefinedOr(pending.passkeyId);
       const maybePasskeyId = Option.isSome(maybeNoted) ? maybeNoted : yield* passkeyIdOf(call);
-      return Resumed.Waiting({ approval: {
-        status: "passkeyApproval",
-        reason: pending.reason,
-        url: pending.pageUrl,
-        rpId: pending.rpId,
-        maybePasskeyId,
-      } });
+      return Resumed.Waiting({
+        approval: {
+          status: "passkeyApproval",
+          reason: pending.reason,
+          url: pending.pageUrl,
+          rpId: pending.rpId,
+          maybePasskeyId,
+        },
+      });
     }
     yield* run(() => call.ctx.runMutation(internal.resource.forgetPasskeyApproval, { packageName }));
     return Resumed.Ready({ maybeOtp: polled.status === "approved" ? Option.some(polled.otp) : Option.none() });
@@ -249,8 +261,11 @@ const personNeededFor = (approval: PasskeyApproval) => ({
 
 /** npm's unpublish policy keeps the package; a later removal can succeed once the conditions npm named no longer hold. */
 const keptByPolicy = (packageName: string, criteria: ReadonlyArray<string>) =>
-  refused(`npm keeps ${packageName} under its unpublish policy (https://docs.npmjs.com/policies/unpublish)${
-    criteria.length === 0 ? "" : `: it ${criteria.join(", ")}`}. Nothing changed; remove it again once that no longer holds`);
+  refused(
+    `npm keeps ${packageName} under its unpublish policy (https://docs.npmjs.com/policies/unpublish)${
+      criteria.length === 0 ? "" : `: it ${criteria.join(", ")}`
+    }. Nothing changed; remove it again once that no longer holds`,
+  );
 
 type Access = "public" | "restricted";
 type Publisher = { readonly repository: { readonly owner: string; readonly name: string }; readonly workflowFile: string; readonly environment: string };
@@ -271,11 +286,21 @@ const resourceOf = (input: { readonly name: string; readonly access: Access; rea
 /** Publishers with the environment the provider's resource names; one with none admits any job and isn't Jive's. */
 const knownPublishers = (listed: ReadonlyArray<TrustedPublisher>): ReadonlyArray<KnownPublisher> =>
   listed.flatMap(({ claims, status }) =>
-    Option.toArray(Option.fromUndefinedOr(claims.environment)).map((environment) => ({ repository: claims.repository, workflowFile: claims.workflowFile, environment, status })));
+    Option.toArray(Option.fromUndefinedOr(claims.environment)).map((environment) => ({
+      repository: claims.repository,
+      workflowFile: claims.workflowFile,
+      environment,
+      status,
+    })),
+  );
 
 /** What provisioning a package came to, before it is recorded. */
 type Outcome =
-  | { readonly status: "provisioned"; readonly registeredPublishers: Array<{ environment: string; registeredAt: number }>; readonly publishers: ReadonlyArray<KnownPublisher> }
+  | {
+      readonly status: "provisioned";
+      readonly registeredPublishers: Array<{ environment: string; registeredAt: number }>;
+      readonly publishers: ReadonlyArray<KnownPublisher>;
+    }
   | typeof inProgress
   | PasskeyApproval
   | { readonly status: "refused"; readonly reason: string };
@@ -311,7 +336,10 @@ const ensurePublishers = (input: {
     for (const publisher of input.publishers) {
       const claims = claimsOf(publisher);
       const listed = yield* npm.listTrustedPublishers({ packageName, account });
-      const maybeStartedAt = Option.map(Arr.findFirst(input.pendingAttempts, (entry) => sameClaims(entry.claims, claims)), ({ startedAt }) => startedAt);
+      const maybeStartedAt = Option.map(
+        Arr.findFirst(input.pendingAttempts, (entry) => sameClaims(entry.claims, claims)),
+        ({ startedAt }) => startedAt,
+      );
       const plan = planPublisher({
         listed,
         wanted: claims,
@@ -327,7 +355,10 @@ const ensurePublishers = (input: {
       for (const id of plan.removeIds) {
         if (!(yield* input.prepareWrite(Option.none()))) return inProgress;
         const removed = yield* withSecurityKey(
-          input.call, packageName, `remove trusted publisher ${id} from ${packageName}`, "provision",
+          input.call,
+          packageName,
+          `remove trusted publisher ${id} from ${packageName}`,
+          "provision",
           yield* npm.removeTrustedPublisher({ packageName, id, account, maybeOtp: input.maybeOtp }),
           (otp) => Effect.gen(() => npm.removeTrustedPublisher({ packageName, id, account, maybeOtp: Option.some(otp) })),
         );
@@ -336,7 +367,10 @@ const ensurePublishers = (input: {
       const startedAt = Date.now();
       if (!(yield* input.prepareWrite(Option.some({ claims, startedAt })))) return inProgress;
       const added = yield* withSecurityKey(
-        input.call, packageName, `register a trusted publisher on ${packageName}`, "provision",
+        input.call,
+        packageName,
+        `register a trusted publisher on ${packageName}`,
+        "provision",
         yield* npm.addTrustedPublisher({ packageName, account, claims, maybeOtp: input.maybeOtp }),
         (otp) => Effect.gen(() => npm.addTrustedPublisher({ packageName, account, claims, maybeOtp: Option.some(otp) })),
       );
@@ -348,11 +382,14 @@ const ensurePublishers = (input: {
   });
 
 /** Provisions with the package's claim held, and records what it did: the standard call, as `packages.create`. */
-const provisionOwned = (call: ResourceCall, input: {
-  readonly packageName: string;
-  readonly access: Access;
-  readonly publishers: ReadonlyArray<Publisher>;
-}) =>
+const provisionOwned = (
+  call: ResourceCall,
+  input: {
+    readonly packageName: string;
+    readonly access: Access;
+    readonly publishers: ReadonlyArray<Publisher>;
+  },
+) =>
   Effect.gen(function* () {
     const { ctx, caller, token } = call;
     if (Option.isSome(call.maybeImmutableIds)) return pinnedName();
@@ -363,8 +400,12 @@ const provisionOwned = (call: ResourceCall, input: {
     if (!isPackageName(packageName)) return notAName(packageName);
     if (input.publishers.length === 0) return refused("a package needs a publisher: the repository, workflow and environment that publishes it");
     // npm reads a publisher with no environment as one that admits every job.
-    if (input.publishers.some((publisher) => publisher.environment === "")) return refused("a publisher needs the GitHub Actions environment the job publishes from");
-    const isBoundElsewhere = Effect.map(maybeFound(() => ctx.runQuery(internal.resource.packageOwner, { packageName })), Option.exists((owner) => owner !== codeRepositoryId));
+    if (input.publishers.some((publisher) => publisher.environment === ""))
+      return refused("a publisher needs the GitHub Actions environment the job publishes from");
+    const isBoundElsewhere = Effect.map(
+      maybeFound(() => ctx.runQuery(internal.resource.packageOwner, { packageName })),
+      Option.exists((owner) => owner !== codeRepositoryId),
+    );
     if (yield* isBoundElsewhere) return notBoundHere(packageName);
     const maybePrevious = yield* maybeFound(() => ctx.runQuery(internal.resource.packageRecord, { packageName }));
     const maybeVerified = pipe(
@@ -372,11 +413,24 @@ const provisionOwned = (call: ResourceCall, input: {
       Option.filter((previous) => previous.codeRepositoryId === codeRepositoryId),
       Option.flatMap((previous) => Option.fromUndefinedOr(previous.verifiedPublishers)),
     );
-    if (Option.exists(maybeVerified, (verified) => input.publishers.every((publisher) => publisher.workflowFile === PIPELINE_WORKFLOW_FILE &&
-      verified.some((one) => sameClaims(claimsOf(publisher), claimsOf({ ...one, workflowFile: PIPELINE_WORKFLOW_FILE })))))) {
+    if (
+      Option.exists(maybeVerified, (verified) =>
+        input.publishers.every(
+          (publisher) =>
+            publisher.workflowFile === PIPELINE_WORKFLOW_FILE &&
+            verified.some((one) => sameClaims(claimsOf(publisher), claimsOf({ ...one, workflowFile: PIPELINE_WORKFLOW_FILE }))),
+        ),
+      )
+    ) {
       // The publish step still proves current npm acceptance by exchanging its own signed GitHub identity.
-      return { status: "ready" as const, resource: resourceOf({ name: packageName, access: input.access,
-        publishers: input.publishers.map((publisher) => ({ ...publisher, status: "unvalidated" as const })) }) };
+      return {
+        status: "ready" as const,
+        resource: resourceOf({
+          name: packageName,
+          access: input.access,
+          publishers: input.publishers.map((publisher) => ({ ...publisher, status: "unvalidated" as const })),
+        }),
+      };
     }
     const resumed = yield* resumePasskey(call, packageName, "provision");
     if (resumed._tag === "Waiting") return resumed.approval;
@@ -385,54 +439,90 @@ const provisionOwned = (call: ResourceCall, input: {
     const claimed = yield* run(() => ctx.runMutation(internal.resource.claim, { packageName, holder, expiresInMs: CLAIM_MS }));
     if (!claimed) return inProgress;
     const claim = { packageName, codeRepositoryId, holder };
-    const prepareWrite = (maybePublisher: Option.Option<PublisherAttempt>) => run(() => ctx.runMutation(internal.resource.prepareWrite, {
-      ...claim, ...Record.getSomes({ publisher: maybePublisher }),
-    }));
+    const prepareWrite = (maybePublisher: Option.Option<PublisherAttempt>) =>
+      run(() =>
+        ctx.runMutation(internal.resource.prepareWrite, {
+          ...claim,
+          ...Record.getSomes({ publisher: maybePublisher }),
+        }),
+      );
     const work = Effect.gen(function* () {
-      const outcome = yield* onNpm(Effect.gen(function* () {
-        const npm = yield* NpmRegistry;
-        const maybeMaintainers = yield* npm.maintainers(packageName);
-        if (Option.isSome(maybeMaintainers) && !maybeMaintainers.value.includes(yield* npm.username(token))) {
-          return refused(`${packageName} exists on npm and the organization's npm account does not maintain it`);
-        }
-        const reservation = yield* run(() => ctx.runMutation(internal.resource.reservePackage, claim));
-        if (reservation === "claimLost") return inProgress;
-        if (reservation === "boundElsewhere") return notBoundHere(packageName);
-        if (Option.isNone(maybeMaintainers)) {
-          if (!(yield* prepareWrite(Option.none()))) return inProgress;
-          const placeholder = { packageName, account: token, access: input.access, version: PLACEHOLDER_VERSION, description: placeholderDescription(packageName) };
-          const published = yield* withSecurityKey(
-            call, packageName, `publish ${packageName}'s placeholder`, "provision",
-            yield* npm.publishPlaceholder({ ...placeholder, maybeOtp }),
-            (otp) => Effect.gen(() => npm.publishPlaceholder({ ...placeholder, maybeOtp: Option.some(otp) })),
-          );
-          if (published.status !== "done") return published;
-        }
-        const maybeReady = yield* maybeFound(() => ctx.runQuery(internal.resource.packageRecord, { packageName }));
-        return yield* ensurePublishers({
-          packageName, account: token, publishers: input.publishers, now: Date.now(), prepareWrite, maybeOtp, call,
-          pendingAttempts: reservation.publisherAttempts,
-          registeredAt: (environment) => pipe(
-            maybeReady,
-            Option.flatMap(({ trustedPublishers }) => Arr.findFirst(trustedPublishers, (entry) => entry.environment === environment)),
-            Option.map(({ registeredAt }) => registeredAt),
-          ),
-        });
-      }));
+      const outcome = yield* onNpm(
+        Effect.gen(function* () {
+          const npm = yield* NpmRegistry;
+          const maybeMaintainers = yield* npm.maintainers(packageName);
+          if (Option.isSome(maybeMaintainers) && !maybeMaintainers.value.includes(yield* npm.username(token))) {
+            return refused(`${packageName} exists on npm and the organization's npm account does not maintain it`);
+          }
+          const reservation = yield* run(() => ctx.runMutation(internal.resource.reservePackage, claim));
+          if (reservation === "claimLost") return inProgress;
+          if (reservation === "boundElsewhere") return notBoundHere(packageName);
+          if (Option.isNone(maybeMaintainers)) {
+            if (!(yield* prepareWrite(Option.none()))) return inProgress;
+            const placeholder = {
+              packageName,
+              account: token,
+              access: input.access,
+              version: PLACEHOLDER_VERSION,
+              description: placeholderDescription(packageName),
+            };
+            const published = yield* withSecurityKey(
+              call,
+              packageName,
+              `publish ${packageName}'s placeholder`,
+              "provision",
+              yield* npm.publishPlaceholder({ ...placeholder, maybeOtp }),
+              (otp) => Effect.gen(() => npm.publishPlaceholder({ ...placeholder, maybeOtp: Option.some(otp) })),
+            );
+            if (published.status !== "done") return published;
+          }
+          const maybeReady = yield* maybeFound(() => ctx.runQuery(internal.resource.packageRecord, { packageName }));
+          return yield* ensurePublishers({
+            packageName,
+            account: token,
+            publishers: input.publishers,
+            now: Date.now(),
+            prepareWrite,
+            maybeOtp,
+            call,
+            pendingAttempts: reservation.publisherAttempts,
+            registeredAt: (environment) =>
+              pipe(
+                maybeReady,
+                Option.flatMap(({ trustedPublishers }) => Arr.findFirst(trustedPublishers, (entry) => entry.environment === environment)),
+                Option.map(({ registeredAt }) => registeredAt),
+              ),
+          });
+        }),
+      );
       if (outcome.status !== "provisioned") return outcome;
-      const recorded = yield* run(() => ctx.runMutation(internal.resource.recordProvisioned, {
-        ...claim, registeredPublishers: outcome.registeredPublishers, now: Date.now(),
-      }));
+      const recorded = yield* run(() =>
+        ctx.runMutation(internal.resource.recordProvisioned, {
+          ...claim,
+          registeredPublishers: outcome.registeredPublishers,
+          now: Date.now(),
+        }),
+      );
       if (!recorded) return (yield* isBoundElsewhere) ? notBoundHere(packageName) : inProgress;
       return { status: "ready" as const, resource: resourceOf({ name: packageName, access: input.access, publishers: outcome.publishers }) };
     });
-    return yield* pipe(work, Effect.ensuring(pipe(run(() => ctx.runMutation(internal.resource.release, { packageName, holder })), Effect.ignore)));
+    return yield* pipe(
+      work,
+      Effect.ensuring(
+        pipe(
+          run(() => ctx.runMutation(internal.resource.release, { packageName, holder })),
+          Effect.ignore,
+        ),
+      ),
+    );
   });
 
 /** Whether the holder is a code repository and the package is bound to, or reserved for, another. An account's holder is no repository. */
 const isAnothers = (ctx: SystemCtx, holder: string, packageName: string): Effect.Effect<boolean, SystemFailure> =>
-  Effect.map(maybeFound(() => ctx.runQuery(internal.resource.packageOwner, { packageName })), (maybeOwner) =>
-    Option.exists(Option.all({ owner: maybeOwner, repository: repositoryOf(holder) }), ({ owner, repository }) => owner !== repository));
+  Effect.map(
+    maybeFound(() => ctx.runQuery(internal.resource.packageOwner, { packageName })),
+    (maybeOwner) => Option.exists(Option.all({ owner: maybeOwner, repository: repositoryOf(holder) }), ({ owner, repository }) => owner !== repository),
+  );
 
 /** npm, for `defineConnector`. */
 export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
@@ -452,17 +542,22 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
    * browser login covers every resource type; npm says nothing of what any other token may do, so it covers none.
    */
   exchange: ({ blob }) =>
-    pipe(onNpm(Effect.gen(function* () {
-      const npm = yield* NpmRegistry;
-      const account = parseNpmBlob(blob);
-      if (account.token.trim() === "") return yield* Effect.fail({ message: "the npm token is empty" });
-      const username = yield* npm.username({ token: account.token });
-      return {
-        credential: { blob: npmBlob(account), maybeExpiresAt: account.maybeSessionExpiresAt, refreshable: false },
-        account: { id: username, name: username },
-        covers: Option.isNone(account.maybeSessionExpiresAt) ? [] : EVERY_RESOURCE_TYPE,
-      };
-    })), Effect.mapError(() => ({ ...failure("npm could not verify the account"), maybeCode: Option.some("npmAccount") }))),
+    pipe(
+      onNpm(
+        Effect.gen(function* () {
+          const npm = yield* NpmRegistry;
+          const account = parseNpmBlob(blob);
+          if (account.token.trim() === "") return yield* Effect.fail({ message: "the npm token is empty" });
+          const username = yield* npm.username({ token: account.token });
+          return {
+            credential: { blob: npmBlob(account), maybeExpiresAt: account.maybeSessionExpiresAt, refreshable: false },
+            account: { id: username, name: username },
+            covers: Option.isNone(account.maybeSessionExpiresAt) ? [] : EVERY_RESOURCE_TYPE,
+          };
+        }),
+      ),
+      Effect.mapError(() => ({ ...failure("npm could not verify the account"), maybeCode: Option.some("npmAccount") })),
+    ),
 
   credentialFor,
 
@@ -473,8 +568,19 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
   /** Ends only a token Jive made for this connection: a token the organization's pipelines also use must outlive it. */
   end: ({ token }) => {
     if (!token.endable) return Effect.void;
-    if (Option.isNone(token.maybeSessionExpiresAt)) return Effect.mapError(onRegistry(Effect.gen(function* () { yield* (yield* NpmRegistry).endToken(token); })), ({ message }) => failure(message));
-    return Effect.flatMap(run(() => endWebSession(token.token, npmRegistryUrl())), (ended) => ended ? Effect.void : Effect.fail(failure("npm could not end the browser session")));
+    if (Option.isNone(token.maybeSessionExpiresAt))
+      return Effect.mapError(
+        onRegistry(
+          Effect.gen(function* () {
+            yield* (yield* NpmRegistry).endToken(token);
+          }),
+        ),
+        ({ message }) => failure(message),
+      );
+    return Effect.flatMap(
+      run(() => endWebSession(token.token, npmRegistryUrl())),
+      (ended) => (ended ? Effect.void : Effect.fail(failure("npm could not end the browser session"))),
+    );
   },
 
   // npm issues nothing that can be renewed without a person, so no connection of npm says it is refreshable.
@@ -507,9 +613,11 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
       );
       if (verified._tag === "Failure") return refused(verified.failure.message);
       if (Option.isNone(maybeRecord)) return { status: "unavailable" as const, reason: `${packageName} isn't provisioned for this code repository` };
-      const exchanged = yield* onNpm(Effect.gen(function* () {
-        return yield* (yield* NpmRegistry).exchangeIdToken({ packageName, idToken });
-      }));
+      const exchanged = yield* onNpm(
+        Effect.gen(function* () {
+          return yield* (yield* NpmRegistry).exchangeIdToken({ packageName, idToken });
+        }),
+      );
       return exchanged.status === "exchanged"
         ? { status: "issued" as const, variables: { NPM_TOKEN: exchanged.token }, maybeExpiresAt: Option.some(exchanged.expiresAt) }
         : { status: "unavailable" as const, reason: `npm has no publisher of ${packageName} that trusts this job (it answered ${exchanged.httpStatus})` };
@@ -519,105 +627,155 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
     /** An npm organization. npm makes one only on its web pages, and has no API to list a person's. */
     organization: {
       create: () => Effect.succeed({ status: "personNeeded" as const, reason: "npm makes an organization only on its own page", url: CREATE_ORGANIZATION_URL }),
-      get: ({ id, token, maybeImmutableIds }) => onNpm(Effect.gen(function* () {
-        if (Option.isSome(maybeImmutableIds)) return { status: "missing" as const };
-        const npm = yield* NpmRegistry;
-        if (!isOrganizationName(id)) return { status: "missing" as const };
-        return (yield* npm.organizationExists({ organization: id, account: token }))
-          ? { status: "found" as const, resource: { id, name: id } }
-          : { status: "missing" as const };
-      })),
+      get: ({ id, token, maybeImmutableIds }) =>
+        onNpm(
+          Effect.gen(function* () {
+            if (Option.isSome(maybeImmutableIds)) return { status: "missing" as const };
+            const npm = yield* NpmRegistry;
+            if (!isOrganizationName(id)) return { status: "missing" as const };
+            return (yield* npm.organizationExists({ organization: id, account: token }))
+              ? { status: "found" as const, resource: { id, name: id } }
+              : { status: "missing" as const };
+          }),
+        ),
       list: () => Effect.fail(failure("npm has no way to list the organizations of an account")),
-      update: ({ id, maybeImmutableIds }) => Effect.succeed(Option.isSome(maybeImmutableIds) ? pinnedName() : { status: "ready" as const, resource: { id, name: id } }),
-      remove: ({ id, maybeImmutableIds }) => Effect.succeed(Option.isSome(maybeImmutableIds) ? pinnedName() : { status: "personNeeded" as const, reason: "npm deletes an organization only on its own page", url: `https://www.npmjs.com/settings/${encodeURIComponent(id)}/members` }),
+      update: ({ id, maybeImmutableIds }) =>
+        Effect.succeed(Option.isSome(maybeImmutableIds) ? pinnedName() : { status: "ready" as const, resource: { id, name: id } }),
+      remove: ({ id, maybeImmutableIds }) =>
+        Effect.succeed(
+          Option.isSome(maybeImmutableIds)
+            ? pinnedName()
+            : {
+                status: "personNeeded" as const,
+                reason: "npm deletes an organization only on its own page",
+                url: `https://www.npmjs.com/settings/${encodeURIComponent(id)}/members`,
+              },
+        ),
     },
     package: {
       create: (input) => provisionOwned(input, { packageName: input.spec.name, access: input.spec.access, publishers: input.spec.publishers }),
-      get: ({ id, token, caller, ctx, maybeImmutableIds }) => Effect.gen(function* () {
-        if (Option.isSome(maybeImmutableIds)) return { status: "missing" as const };
-        if (!isPackageName(id)) return { status: "missing" as const };
-        if (yield* isAnothers(ctx, caller.holder, id)) return { status: "missing" as const };
-        return yield* onNpm(Effect.gen(function* () {
-          const npm = yield* NpmRegistry;
-          if (Option.isNone(yield* npm.maintainers(id))) return { status: "missing" as const };
-          const publishers = knownPublishers(yield* npm.listTrustedPublishers({ packageName: id, account: token }));
-          const access = yield* npm.access({ packageName: id, account: token });
-          return { status: "found" as const, resource: resourceOf({ name: id, access, publishers }) };
-        }));
-      }),
+      get: ({ id, token, caller, ctx, maybeImmutableIds }) =>
+        Effect.gen(function* () {
+          if (Option.isSome(maybeImmutableIds)) return { status: "missing" as const };
+          if (!isPackageName(id)) return { status: "missing" as const };
+          if (yield* isAnothers(ctx, caller.holder, id)) return { status: "missing" as const };
+          return yield* onNpm(
+            Effect.gen(function* () {
+              const npm = yield* NpmRegistry;
+              if (Option.isNone(yield* npm.maintainers(id))) return { status: "missing" as const };
+              const publishers = knownPublishers(yield* npm.listTrustedPublishers({ packageName: id, account: token }));
+              const access = yield* npm.access({ packageName: id, account: token });
+              return { status: "found" as const, resource: resourceOf({ name: id, access, publishers }) };
+            }),
+          );
+        }),
       // npm lists packages by organization without their publishers, so those are read by `get`, one package at a time.
-      list: ({ parent, token, caller }) => onNpm(Effect.gen(function* () {
-        if (!caller.holder.startsWith("account:") || caller.holder.length === "account:".length) {
-          return yield* Effect.fail(failure("only an account holder with a grant may list an npm scope"));
-        }
-        if (!parent.scope.startsWith("@")) return yield* Effect.fail(failure("npm cannot list unscoped packages"));
-        const organization = parent.scope.slice(1);
-        if (!isOrganizationName(organization)) return yield* Effect.fail(failure("that isn't a name npm gives an organization"));
-        const names = yield* (yield* NpmRegistry).packagesOf({ organization, account: token });
-        return names.filter((name) => name.startsWith(parent.scope + "/") && isPackageName(name))
-          .map((name) => resourceOf({ name, access: "public", publishers: [] }));
-      })),
-      update: (input) => Effect.gen(function* () {
-        const { id, changes, ctx, caller, token } = input;
-        if (Option.isSome(input.maybeImmutableIds)) return pinnedName();
-        if (!isPackageName(id)) return notAName(id);
-        const maybeRecord = yield* maybeFound(() => ctx.runQuery(internal.resource.packageRecord, { packageName: id }));
-        const maybeRepository = repositoryOf(caller.holder);
-        if (Option.isNone(maybeRecord) || Option.isNone(maybeRepository)) return { status: "missing" as const };
-        if (maybeRecord.value.codeRepositoryId !== maybeRepository.value) return notBoundHere(id);
-        const maybeAccess = Option.fromUndefinedOr(changes.access);
-        const maybePublishers = Option.fromUndefinedOr(changes.publishers);
-        if (Option.isSome(maybeAccess)) {
-          const access = maybeAccess.value;
-          const resumed = yield* resumePasskey(input, id, "access");
-          if (resumed._tag === "Waiting") return resumed.approval;
-          const changed = yield* onNpm(Effect.gen(function* () {
-            const npm = yield* NpmRegistry;
-            return yield* withSecurityKey(
-              input, id, `change the access of ${id}`, "access",
-              yield* npm.setAccess({ packageName: id, account: token, access, maybeOtp: resumed.maybeOtp }),
-              (otp) => Effect.gen(() => npm.setAccess({ packageName: id, account: token, access, maybeOtp: Option.some(otp) })),
+      list: ({ parent, token, caller }) =>
+        onNpm(
+          Effect.gen(function* () {
+            if (!caller.holder.startsWith("account:") || caller.holder.length === "account:".length) {
+              return yield* Effect.fail(failure("only an account holder with a grant may list an npm scope"));
+            }
+            if (!parent.scope.startsWith("@")) return yield* Effect.fail(failure("npm cannot list unscoped packages"));
+            const organization = parent.scope.slice(1);
+            if (!isOrganizationName(organization)) return yield* Effect.fail(failure("that isn't a name npm gives an organization"));
+            const names = yield* (yield* NpmRegistry).packagesOf({ organization, account: token });
+            return names
+              .filter((name) => name.startsWith(parent.scope + "/") && isPackageName(name))
+              .map((name) => resourceOf({ name, access: "public", publishers: [] }));
+          }),
+        ),
+      update: (input) =>
+        Effect.gen(function* () {
+          const { id, changes, ctx, caller, token } = input;
+          if (Option.isSome(input.maybeImmutableIds)) return pinnedName();
+          if (!isPackageName(id)) return notAName(id);
+          const maybeRecord = yield* maybeFound(() => ctx.runQuery(internal.resource.packageRecord, { packageName: id }));
+          const maybeRepository = repositoryOf(caller.holder);
+          if (Option.isNone(maybeRecord) || Option.isNone(maybeRepository)) return { status: "missing" as const };
+          if (maybeRecord.value.codeRepositoryId !== maybeRepository.value) return notBoundHere(id);
+          const maybeAccess = Option.fromUndefinedOr(changes.access);
+          const maybePublishers = Option.fromUndefinedOr(changes.publishers);
+          if (Option.isSome(maybeAccess)) {
+            const access = maybeAccess.value;
+            const resumed = yield* resumePasskey(input, id, "access");
+            if (resumed._tag === "Waiting") return resumed.approval;
+            const changed = yield* onNpm(
+              Effect.gen(function* () {
+                const npm = yield* NpmRegistry;
+                return yield* withSecurityKey(
+                  input,
+                  id,
+                  `change the access of ${id}`,
+                  "access",
+                  yield* npm.setAccess({ packageName: id, account: token, access, maybeOtp: resumed.maybeOtp }),
+                  (otp) => Effect.gen(() => npm.setAccess({ packageName: id, account: token, access, maybeOtp: Option.some(otp) })),
+                );
+              }),
             );
-          }));
-          if (changed.status !== "done") return changed;
-        }
-        const current = Option.isSome(maybeAccess)
-          ? maybeAccess.value
-          : yield* onNpm(Effect.gen(function* () { return yield* (yield* NpmRegistry).access({ packageName: id, account: token }); }));
-        if (Option.isSome(maybePublishers)) return yield* provisionOwned(input, { packageName: id, access: current, publishers: maybePublishers.value });
-        const known = knownPublishers(yield* onNpm(Effect.gen(function* () { return yield* (yield* NpmRegistry).listTrustedPublishers({ packageName: id, account: token }); })));
-        return { status: "ready" as const, resource: resourceOf({ name: id, access: current, publishers: known }) };
-      }),
+            if (changed.status !== "done") return changed;
+          }
+          const current = Option.isSome(maybeAccess)
+            ? maybeAccess.value
+            : yield* onNpm(
+                Effect.gen(function* () {
+                  return yield* (yield* NpmRegistry).access({ packageName: id, account: token });
+                }),
+              );
+          if (Option.isSome(maybePublishers)) return yield* provisionOwned(input, { packageName: id, access: current, publishers: maybePublishers.value });
+          const known = knownPublishers(
+            yield* onNpm(
+              Effect.gen(function* () {
+                return yield* (yield* NpmRegistry).listTrustedPublishers({ packageName: id, account: token });
+              }),
+            ),
+          );
+          return { status: "ready" as const, resource: resourceOf({ name: id, access: current, publishers: known }) };
+        }),
       // Unpublishes every version. npm's policy decides whether the package can go, and a refusal is never retried here.
-      remove: (call) => Effect.gen(function* () {
-        const { id, ctx, caller, token, maybeImmutableIds } = call;
-        if (Option.isSome(maybeImmutableIds)) return pinnedName();
-        if (!isPackageName(id)) return notAName(id);
-        if (yield* isAnothers(ctx, caller.holder, id)) return notBoundHere(id);
-        // The package's claim keeps a removal from running beside its provisioning or another removal.
-        const holder = crypto.randomUUID();
-        const claimed = yield* run(() => ctx.runMutation(internal.resource.claim, { packageName: id, holder, expiresInMs: CLAIM_MS }));
-        if (!claimed) return refused(`another call is changing ${id}; remove it again in ${RETRY_AFTER_SECONDS} seconds`);
-        const work = Effect.gen(function* () {
-          const resumed = yield* resumePasskey(call, id, "remove");
-          if (resumed._tag === "Waiting") return personNeededFor(resumed.approval);
-          const outcome = yield* onNpm(Effect.gen(function* () {
-            const npm = yield* NpmRegistry;
-            return yield* withSecurityKey(
-              call, id, `unpublish ${id}`, "remove",
-              yield* npm.unpublish({ packageName: id, account: token, maybeOtp: resumed.maybeOtp }),
-              (otp) => Effect.gen(() => npm.unpublish({ packageName: id, account: token, maybeOtp: Option.some(otp) })),
+      remove: (call) =>
+        Effect.gen(function* () {
+          const { id, ctx, caller, token, maybeImmutableIds } = call;
+          if (Option.isSome(maybeImmutableIds)) return pinnedName();
+          if (!isPackageName(id)) return notAName(id);
+          if (yield* isAnothers(ctx, caller.holder, id)) return notBoundHere(id);
+          // The package's claim keeps a removal from running beside its provisioning or another removal.
+          const holder = crypto.randomUUID();
+          const claimed = yield* run(() => ctx.runMutation(internal.resource.claim, { packageName: id, holder, expiresInMs: CLAIM_MS }));
+          if (!claimed) return refused(`another call is changing ${id}; remove it again in ${RETRY_AFTER_SECONDS} seconds`);
+          const work = Effect.gen(function* () {
+            const resumed = yield* resumePasskey(call, id, "remove");
+            if (resumed._tag === "Waiting") return personNeededFor(resumed.approval);
+            const outcome = yield* onNpm(
+              Effect.gen(function* () {
+                const npm = yield* NpmRegistry;
+                return yield* withSecurityKey(
+                  call,
+                  id,
+                  `unpublish ${id}`,
+                  "remove",
+                  yield* npm.unpublish({ packageName: id, account: token, maybeOtp: resumed.maybeOtp }),
+                  (otp) => Effect.gen(() => npm.unpublish({ packageName: id, account: token, maybeOtp: Option.some(otp) })),
+                );
+              }),
             );
-          }));
-          if (outcome.status === "passkeyApproval") return personNeededFor(outcome);
-          const unpublished = outcome.value;
-          if (unpublished.status === "refusedByPolicy") return keptByPolicy(id, unpublished.criteria);
-          // npm no longer has the package, so nothing this component keeps about it holds.
-          yield* run(() => ctx.runMutation(internal.resource.forgetPackage, { packageName: id, holder }));
-          return unpublished.status === "unpublished" ? { status: "removed" as const } : { status: "missing" as const };
-        });
-        return yield* pipe(work, Effect.ensuring(pipe(run(() => ctx.runMutation(internal.resource.release, { packageName: id, holder })), Effect.ignore)));
-      }),
+            if (outcome.status === "passkeyApproval") return personNeededFor(outcome);
+            const unpublished = outcome.value;
+            if (unpublished.status === "refusedByPolicy") return keptByPolicy(id, unpublished.criteria);
+            // npm no longer has the package, so nothing this component keeps about it holds.
+            yield* run(() => ctx.runMutation(internal.resource.forgetPackage, { packageName: id, holder }));
+            return unpublished.status === "unpublished" ? { status: "removed" as const } : { status: "missing" as const };
+          });
+          return yield* pipe(
+            work,
+            Effect.ensuring(
+              pipe(
+                run(() => ctx.runMutation(internal.resource.release, { packageName: id, holder })),
+                Effect.ignore,
+              ),
+            ),
+          );
+        }),
     },
   },
 };

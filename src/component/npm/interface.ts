@@ -16,7 +16,8 @@ export class RegistryRequestFailed extends Data.TaggedError("RegistryRequestFail
 }
 
 /** A failure that says nothing of the sign-in. */
-export const registryFailure = (operation: string, detail: string): RegistryRequestFailed => new RegistryRequestFailed({ operation, detail, signInExpired: false });
+export const registryFailure = (operation: string, detail: string): RegistryRequestFailed =>
+  new RegistryRequestFailed({ operation, detail, signInExpired: false });
 
 /** One registry operation acting as a person's account. */
 export interface AsAccount {
@@ -54,9 +55,7 @@ export type WriteAnswer<A> = { readonly status: "done"; readonly value: A } | Se
  * ("has dependent packages in the registry"), and none when it names none.
  */
 export type Unpublished =
-  | { readonly status: "unpublished" }
-  | { readonly status: "missing" }
-  | { readonly status: "refusedByPolicy"; readonly criteria: ReadonlyArray<string> };
+  { readonly status: "unpublished" } | { readonly status: "missing" } | { readonly status: "refusedByPolicy"; readonly criteria: ReadonlyArray<string> };
 
 /**
  * One npm registry, reached over its HTTP API. It holds no credential: each call that acts as an account brings
@@ -75,30 +74,23 @@ export interface INpmRegistry {
   /** The npm username `account`'s token belongs to. */
   username(account: Account): Effect.fn.Return<string, RegistryRequestFailed>;
   /** Publishes `version` of a new package holding only `package.json`, under the `latest` dist-tag. */
-  publishPlaceholder(input: WriteAsAccount & { readonly version: string; readonly description: string; readonly access: PackageAccess }): Effect.fn.Return<
-    WriteAnswer<"published">,
-    RegistryRequestFailed
-  >;
+  publishPlaceholder(
+    input: WriteAsAccount & { readonly version: string; readonly description: string; readonly access: PackageAccess },
+  ): Effect.fn.Return<WriteAnswer<"published">, RegistryRequestFailed>;
   /**
    * The package's GitHub Actions trusted publishers, each `validated` when some version of the package names it as
    * its publisher; publishers of other providers are left out. A read: npm asking for a second factor fails it.
    */
   listTrustedPublishers(input: AsAccount): Effect.fn.Return<ReadonlyArray<TrustedPublisher>, RegistryRequestFailed>;
   /** Checks the exact workflow and direct-publish permission, following npm's web challenge when required. */
-  hasTrustedPublisher(input: WriteAsAccount & { readonly claims: TrustedPublisherClaims }): Effect.fn.Return<
-    WriteAnswer<boolean>,
-    RegistryRequestFailed
-  >;
+  hasTrustedPublisher(input: WriteAsAccount & { readonly claims: TrustedPublisherClaims }): Effect.fn.Return<WriteAnswer<boolean>, RegistryRequestFailed>;
   /**
    * Asks npm to list the package's trusted publishers only for the security-key page npm puts in front of it. It changes
    * nothing at npm. `done` when npm listed them without asking for the key.
    */
   askForSecurityKey(input: AsAccount): Effect.fn.Return<WriteAnswer<"notAsked">, RegistryRequestFailed>;
   /** Adds a trusted publisher allowed to publish the package. */
-  addTrustedPublisher(input: WriteAsAccount & { readonly claims: TrustedPublisherClaims }): Effect.fn.Return<
-    WriteAnswer<"added">,
-    RegistryRequestFailed
-  >;
+  addTrustedPublisher(input: WriteAsAccount & { readonly claims: TrustedPublisherClaims }): Effect.fn.Return<WriteAnswer<"added">, RegistryRequestFailed>;
   /** Deletes one trusted publisher; false when the registry has no publisher with that id. */
   removeTrustedPublisher(input: WriteAsAccount & { readonly id: string }): Effect.fn.Return<WriteAnswer<boolean>, RegistryRequestFailed>;
   access(input: AsAccount): Effect.fn.Return<PackageAccess, RegistryRequestFailed>;
@@ -120,7 +112,6 @@ export interface INpmRegistry {
 
 /** npm's answer to an exchange. `noPublisher`: the package doesn't exist, or none of its publishers trusts the job. */
 export type ExchangeAnswer =
-  | { readonly status: "exchanged"; readonly token: string; readonly expiresAt: number }
-  | { readonly status: "noPublisher"; readonly httpStatus: number };
+  { readonly status: "exchanged"; readonly token: string; readonly expiresAt: number } | { readonly status: "noPublisher"; readonly httpStatus: number };
 
 export class NpmRegistry extends Context.Service<NpmRegistry, INpmRegistry>()("NpmRegistry") {}

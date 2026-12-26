@@ -18,7 +18,8 @@ export const empty = (status: number, headers: Readonly<Record<string, string>> 
   new Response(new ReadableStream({ start: (stream) => stream.close() }), { status, headers });
 
 /** A request's JSON body in the shape its endpoint takes, or a failure that names what is wrong with it. */
-export const bodyOf = <S extends Schema.ConstraintDecoder<unknown>>(schema: S, text: string): S["Type"] => Schema.decodeUnknownSync(Schema.fromJsonString(schema))(text);
+export const bodyOf = <S extends Schema.ConstraintDecoder<unknown>>(schema: S, text: string): S["Type"] =>
+  Schema.decodeUnknownSync(Schema.fromJsonString(schema))(text);
 
 /** The part of `text` between `before` and `after`, or none when it isn't written so. */
 export const between = (text: string, before: string, after: string): Option.Option<string> =>
@@ -27,7 +28,11 @@ export const between = (text: string, before: string, after: string): Option.Opt
     : Option.none();
 
 /** The segments of a path, each unescaped, to route a request by. */
-export const segmentsOf = (path: string): ReadonlyArray<string> => path.split("/").filter((segment) => segment !== "").map(decodeURIComponent);
+export const segmentsOf = (path: string): ReadonlyArray<string> =>
+  path
+    .split("/")
+    .filter((segment) => segment !== "")
+    .map(decodeURIComponent);
 /** The segment of a path already known to be that long. */
 export const at = (segments: ReadonlyArray<string>, index: number): string => Option.getOrThrow(Arr.get(segments, index));
 

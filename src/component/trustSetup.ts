@@ -18,28 +18,29 @@ import type { Account } from "./validators";
 const TTL = 15 * 60_000;
 const POLL_MS = 2000;
 const LOGIN_POLL_MS = 5000;
-const npm = <A, E>(effect: Effect.Effect<A, E, NpmRegistry>) =>
-  Effect.runPromise(Effect.provide(effect, npmRegistryLayer(npmRegistryUrl())));
+const npm = <A, E>(effect: Effect.Effect<A, E, NpmRegistry>) => Effect.runPromise(Effect.provide(effect, npmRegistryLayer(npmRegistryUrl())));
 
 /** Where an approval session is, as it is sealed between calls. A session started by the version before reads the same. */
-const StateText = Schema.fromJsonString(Schema.Union([
-  Schema.Struct({
-    kind: Schema.Literal("login"),
-    page: Schema.String,
-    login: Schema.String,
-    notBefore: Schema.Number,
-    securityKeyAttempted: Schema.OptionFromOptionalKey(Schema.Boolean),
-  }),
-  Schema.Struct({
-    kind: Schema.Literal("trust"),
-    token: Schema.String,
-    index: Schema.Number,
-    phase: Schema.Literals(["placeholder", "inspect", "add", "verify"]),
-    notBefore: Schema.Number,
-    /** npm's page this waits on, and where the registry says how that went. */
-    approval: Schema.OptionFromOptionalKey(Schema.Struct({ page: Schema.String, poll: Schema.String })),
-  }),
-]));
+const StateText = Schema.fromJsonString(
+  Schema.Union([
+    Schema.Struct({
+      kind: Schema.Literal("login"),
+      page: Schema.String,
+      login: Schema.String,
+      notBefore: Schema.Number,
+      securityKeyAttempted: Schema.OptionFromOptionalKey(Schema.Boolean),
+    }),
+    Schema.Struct({
+      kind: Schema.Literal("trust"),
+      token: Schema.String,
+      index: Schema.Number,
+      phase: Schema.Literals(["placeholder", "inspect", "add", "verify"]),
+      notBefore: Schema.Number,
+      /** npm's page this waits on, and where the registry says how that went. */
+      approval: Schema.OptionFromOptionalKey(Schema.Struct({ page: Schema.String, poll: Schema.String })),
+    }),
+  ]),
+);
 type State = typeof StateText.Type;
 type Phase = Extract<State, { kind: "trust" }>["phase"];
 const encodeState = Schema.encodeSync(StateText);
@@ -47,20 +48,36 @@ type RequestRow = Doc<"trustRequests">;
 const requestArgs = { ...trustSetupArgs, requestId: v.id("trustRequests") };
 
 const refused = (reason: string): TrustSetupReply => ({ status: "refused", reason });
-const working = (row: RequestRow, pollAfterMs = POLL_MS): TrustSetupReply =>
-  ({ status: "working", requestId: row._id, account: row.account, count: row.targets.length, pollAfterMs });
-const waiting = (row: RequestRow, state: State, page: string): TrustSetupReply =>
-  ({ status: "waiting", requestId: row._id, account: row.account, count: row.targets.length, url: page,
-    pollAfterMs: Math.max(POLL_MS, state.notBefore - Date.now()) });
+const working = (row: RequestRow, pollAfterMs = POLL_MS): TrustSetupReply => ({
+  status: "working",
+  requestId: row._id,
+  account: row.account,
+  count: row.targets.length,
+  pollAfterMs,
+});
+const waiting = (row: RequestRow, state: State, page: string): TrustSetupReply => ({
+  status: "waiting",
+  requestId: row._id,
+  account: row.account,
+  count: row.targets.length,
+  url: page,
+  pollAfterMs: Math.max(POLL_MS, state.notBefore - Date.now()),
+});
 
 const binding = (input: Pick<RequestRow, "organization" | "owner" | "connection" | "expiresAt" | "firstRelease">) =>
-  JSON.stringify(["npm-trust", input.organization, input.owner, input.connection, input.expiresAt,
-    ...(Option.isSome(Option.fromUndefinedOr(input.firstRelease)) ? ["first-release"] : [])]);
+  JSON.stringify([
+    "npm-trust",
+    input.organization,
+    input.owner,
+    input.connection,
+    input.expiresAt,
+    ...(Option.isSome(Option.fromUndefinedOr(input.firstRelease)) ? ["first-release"] : []),
+  ]);
 
 async function saveState(ctx: ActionCtx, row: RequestRow, leaseId: string, state: State): Promise<TrustSetupReply> {
   const secret = await sealCredential(Option.fromUndefinedOr(env.CONNECTION_KEY), encodeState(state), binding(row));
   if (typeof secret === "string") return refused("The npm approval session could not be saved.");
-  if (!await ctx.runMutation(internal.trustData.save, { requestId: row._id, leaseId, secret })) return refused("The npm approval session ended.");
+  if (!(await ctx.runMutation(internal.trustData.save, { requestId: row._id, leaseId, secret }))) return refused("The npm approval session ended.");
   const maybePage = state.kind === "login" ? Option.some(state.page) : Option.map(state.approval, ({ page }) => page);
   return Option.match(maybePage, { onNone: () => working(row), onSome: (page) => waiting(row, state, page) });
 }
@@ -97,11 +114,18 @@ export const start = action({
   args: { ...trustSetupArgs, targets: v.array(trustTarget) },
   returns: trustSetupReply,
   handler: async (ctx, args): Promise<TrustSetupReply> => {
-    if (args.targets.length === 0 || args.targets.length > 80 || (Option.isSome(Option.fromUndefinedOr(args.firstRelease)) && args.targets.length !== 1) ||
-      new Set(args.targets.map(({ packageName }) => packageName)).size !== args.targets.length) return refused("The npm package list changed. Try again.");
+    if (
+      args.targets.length === 0 ||
+      args.targets.length > 80 ||
+      (Option.isSome(Option.fromUndefinedOr(args.firstRelease)) && args.targets.length !== 1) ||
+      new Set(args.targets.map(({ packageName }) => packageName)).size !== args.targets.length
+    )
+      return refused("The npm package list changed. Try again.");
     const { targets, ...identity } = args;
     const maybePrior = Option.fromNullishOr(await ctx.runQuery(api.trustData.active, identity));
-    const maybeAccount = Option.fromNullishOr(await ctx.runQuery(internal.trustData.connectedAccount, { organization: args.organization, connection: args.connection }));
+    const maybeAccount = Option.fromNullishOr(
+      await ctx.runQuery(internal.trustData.connectedAccount, { organization: args.organization, connection: args.connection }),
+    );
     if (Option.isNone(maybeAccount)) return refused("The npm account is no longer connected.");
     const account = maybeAccount.value;
     if (Option.isSome(maybePrior)) {
@@ -121,7 +145,13 @@ export const start = action({
     const maybePage = Option.flatMap(maybeLogin, (login) => login.maybeVerificationUrlComplete);
     if (Option.isNone(maybeLogin) || Option.isNone(maybePage)) return refused("npm could not start the approval session.");
     const pending = { ...args, account: account.name, expiresAt: Date.now() + TTL };
-    const state: State = { kind: "login", page: maybePage.value, login: maybeLogin.value.deviceCode, notBefore: Date.now() + LOGIN_POLL_MS, securityKeyAttempted: Option.none() };
+    const state: State = {
+      kind: "login",
+      page: maybePage.value,
+      login: maybeLogin.value.deviceCode,
+      notBefore: Date.now() + LOGIN_POLL_MS,
+      securityKeyAttempted: Option.none(),
+    };
     const secret = await sealCredential(Option.fromUndefinedOr(env.CONNECTION_KEY), encodeState(state), binding(pending));
     if (typeof secret === "string") return refused("The npm approval session could not be saved.");
     const maybeRequestId = Option.fromNullishOr(await ctx.runMutation(internal.trustData.install, { ...pending, secret }));
@@ -132,12 +162,18 @@ export const start = action({
   },
 });
 
-const publisher = (target: TrustTarget) =>
-  ({ provider: "github" as const, repository: target.repository, workflowFile: PIPELINE_WORKFLOW_FILE, environment: target.environment });
+const publisher = (target: TrustTarget) => ({
+  provider: "github" as const,
+  repository: target.repository,
+  workflowFile: PIPELINE_WORKFLOW_FILE,
+  environment: target.environment,
+});
 
 const answerPage = (ctx: ActionCtx, { organization }: Pick<RequestRow, "organization">, pageUrl: string): Promise<SubmitOrgPasskeyResult> =>
-  submitOrgPasskey(ctx, { organization, pageUrl, maybeCredentialId: Option.none() })
-    .catch(() => ({ submitted: false, reason: "the organization's passkey could not answer npm" }));
+  submitOrgPasskey(ctx, { organization, pageUrl, maybeCredentialId: Option.none() }).catch(() => ({
+    submitted: false,
+    reason: "the organization's passkey could not answer npm",
+  }));
 
 /** What one step of a request came to at npm. */
 type StepAnswer = Data.TaggedEnum<{
@@ -153,16 +189,24 @@ type StepAnswer = Data.TaggedEnum<{
 }>;
 const StepAnswer = Data.taggedEnum<StepAnswer>();
 
-async function publishPlaceholder(ctx: ActionCtx, target: TrustTarget, account: Account, username: string, maybeOtp: Option.Option<string>): Promise<StepAnswer> {
+async function publishPlaceholder(
+  ctx: ActionCtx,
+  target: TrustTarget,
+  account: Account,
+  username: string,
+  maybeOtp: Option.Option<string>,
+): Promise<StepAnswer> {
   const { packageName, repositoryId: codeRepositoryId } = target;
   const claim = { packageName, codeRepositoryId, holder: crypto.randomUUID() };
-  if (!await ctx.runMutation(internal.resource.claim, { packageName, holder: claim.holder, expiresInMs: 75_000 })) {
+  if (!(await ctx.runMutation(internal.resource.claim, { packageName, holder: claim.holder, expiresInMs: 75_000 }))) {
     return StepAnswer.Retry();
   }
   try {
-    const maybeMaintainers = await npm(Effect.gen(function* () {
-      return yield* (yield* NpmRegistry).maintainers(packageName);
-    }));
+    const maybeMaintainers = await npm(
+      Effect.gen(function* () {
+        return yield* (yield* NpmRegistry).maintainers(packageName);
+      }),
+    );
     if (Option.isSome(maybeMaintainers)) {
       // A previous call may have published before its reply was recorded. Resume only our reservation.
       const maybeBound = Option.fromNullishOr(await ctx.runQuery(internal.resource.packageOwner, { packageName }));
@@ -172,25 +216,26 @@ async function publishPlaceholder(ctx: ActionCtx, target: TrustTarget, account: 
     }
     const reserved = await ctx.runMutation(internal.resource.reservePackage, claim);
     if (reserved === "boundElsewhere") return StepAnswer.Refused();
-    if (reserved === "claimLost" || !await ctx.runMutation(internal.resource.prepareWrite, claim)) return StepAnswer.Retry();
-    const published = await npm(Effect.gen(function* () {
-      return yield* (yield* NpmRegistry).publishPlaceholder({
-        packageName, account, access: "public", version: PLACEHOLDER_VERSION, description: placeholderDescription(packageName), maybeOtp,
-      });
-    }));
+    if (reserved === "claimLost" || !(await ctx.runMutation(internal.resource.prepareWrite, claim))) return StepAnswer.Retry();
+    const published = await npm(
+      Effect.gen(function* () {
+        return yield* (yield* NpmRegistry).publishPlaceholder({
+          packageName,
+          account,
+          access: "public",
+          version: PLACEHOLDER_VERSION,
+          description: placeholderDescription(packageName),
+          maybeOtp,
+        });
+      }),
+    );
     return published.status === "done" ? StepAnswer.Done() : StepAnswer.SecondFactor(published);
   } finally {
     await ctx.runMutation(internal.resource.release, { packageName, holder: claim.holder });
   }
 }
 
-async function resume(
-  ctx: ActionCtx,
-  row: RequestRow,
-  leaseId: string,
-  state: State,
-  permitted: TrustTarget[],
-): Promise<TrustSetupReply> {
+async function resume(ctx: ActionCtx, row: RequestRow, leaseId: string, state: State, permitted: TrustTarget[]): Promise<TrustSetupReply> {
   const stop = async (reason: string) => {
     await end(ctx, row, leaseId, Option.some(state));
     return refused(reason);
@@ -205,13 +250,25 @@ async function resume(
     const login = await pollWebLogin(current.login, npmRegistryUrl());
     if (login.status === "expired") return stop("The npm sign-in link expired. Start again to get a new link.");
     if (login.status === "pending") return saveState(ctx, row, leaseId, { ...current, notBefore: Date.now() + LOGIN_POLL_MS + login.extraMs });
-    const maybeName = await npm(Effect.option(Effect.gen(function* () { return yield* (yield* NpmRegistry).username({ token: login.token }); })));
+    const maybeName = await npm(
+      Effect.option(
+        Effect.gen(function* () {
+          return yield* (yield* NpmRegistry).username({ token: login.token });
+        }),
+      ),
+    );
     if (!Option.exists(maybeName, (name) => name.toLowerCase() === row.account.toLowerCase())) {
       await revoke(login.token);
       return stop("Sign in to the npm account shown in Connectors.");
     }
-    return saveState(ctx, row, leaseId, { kind: "trust", token: login.token, index: 0,
-      phase: Option.isSome(Option.fromUndefinedOr(row.firstRelease)) ? "placeholder" : "inspect", notBefore: Date.now(), approval: Option.none() });
+    return saveState(ctx, row, leaseId, {
+      kind: "trust",
+      token: login.token,
+      index: 0,
+      phase: Option.isSome(Option.fromUndefinedOr(row.firstRelease)) ? "placeholder" : "inspect",
+      notBefore: Date.now(),
+      approval: Option.none(),
+    });
   }
   const maybeTarget = Arr.get(row.targets, state.index);
   if (Option.isNone(maybeTarget)) {
@@ -219,9 +276,17 @@ async function resume(
     return { status: "done" };
   }
   const target = maybeTarget.value;
-  if (!permitted.some((allowed) => allowed.packageName === target.packageName && allowed.repositoryId === target.repositoryId &&
-    allowed.repository.owner === target.repository.owner && allowed.repository.name === target.repository.name &&
-    allowed.environment === target.environment)) return stop("The npm package list changed. Try again.");
+  if (
+    !permitted.some(
+      (allowed) =>
+        allowed.packageName === target.packageName &&
+        allowed.repositoryId === target.repositoryId &&
+        allowed.repository.owner === target.repository.owner &&
+        allowed.repository.name === target.repository.name &&
+        allowed.environment === target.environment,
+    )
+  )
+    return stop("The npm package list changed. Try again.");
   const eligible = await ctx.runQuery(api.trustData.targets, { organization: row.organization, connection: row.connection, targets: [target] });
   if (eligible.length !== 1) return stop("The npm publish grant changed. Try again.");
   const account = { token: state.token };
@@ -234,13 +299,15 @@ async function resume(
   }
   const ask = (maybeOneTime: Option.Option<string>): Promise<StepAnswer> => {
     if (state.phase === "placeholder") return publishPlaceholder(ctx, target, account, row.account, maybeOneTime);
-    return npm(Effect.gen(function* () {
-      const service = yield* NpmRegistry;
-      const input = { packageName: target.packageName, claims: publisher(target), account, maybeOtp: maybeOneTime };
-      const answer = yield* (state.phase === "add" ? service.addTrustedPublisher(input) : service.hasTrustedPublisher(input));
-      if (answer.status === "secondFactorRequired") return StepAnswer.SecondFactor(answer);
-      return answer.value === false ? StepAnswer.NotListed() : StepAnswer.Done();
-    }));
+    return npm(
+      Effect.gen(function* () {
+        const service = yield* NpmRegistry;
+        const input = { packageName: target.packageName, claims: publisher(target), account, maybeOtp: maybeOneTime };
+        const answer = yield* state.phase === "add" ? service.addTrustedPublisher(input) : service.hasTrustedPublisher(input);
+        if (answer.status === "secondFactorRequired") return StepAnswer.SecondFactor(answer);
+        return answer.value === false ? StepAnswer.NotListed() : StepAnswer.Done();
+      }),
+    );
   };
   // An add is always followed by a fresh read of the exact tuple and direct-publish permission.
   let result = await ask(maybeOtp);
@@ -269,7 +336,7 @@ async function resume(
   if (state.phase === "placeholder") return again("inspect");
   if (state.phase === "add") return again("verify");
   if (result._tag === "NotListed") return state.phase === "verify" ? stop("npm did not confirm the trusted publisher.") : again("add");
-  if (!await ctx.runMutation(internal.trustData.record, { requestId: row._id, leaseId, target })) return stop("The npm publish grant changed. Try again.");
+  if (!(await ctx.runMutation(internal.trustData.record, { requestId: row._id, leaseId, target }))) return stop("The npm publish grant changed. Try again.");
   return again("inspect", state.index + 1);
 }
 

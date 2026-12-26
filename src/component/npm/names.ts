@@ -15,5 +15,8 @@ export const isOrganizationName = (name: string): boolean => !name.startsWith(".
 /** The owner and name of a GitHub repository written `owner/name`, or none for any other text. */
 export function repositoryNameOf(repository: string): Option.Option<{ readonly owner: string; readonly name: string }> {
   const parts = repository.split("/");
-  return Option.filter(Option.all({ owner: Arr.get(parts, 0), name: Arr.get(parts, 1) }), ({ owner, name }) => parts.length === 2 && owner !== "" && name !== "");
+  return Option.filter(
+    Option.all({ owner: Arr.get(parts, 0), name: Arr.get(parts, 1) }),
+    ({ owner, name }) => parts.length === 2 && owner !== "" && name !== "",
+  );
 }

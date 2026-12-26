@@ -87,12 +87,24 @@ beforeEach(async () => {
 
 describe("a sealed credential", () => {
   test.each([
-    { name: "with everything", stored: '{"token":"t","endable":true,"sessionExpiresAt":5,"passkeyId":"k"}', kept: '{"token":"t","endable":true,"sessionExpiresAt":5,"passkeyId":"k"}' },
+    {
+      name: "with everything",
+      stored: '{"token":"t","endable":true,"sessionExpiresAt":5,"passkeyId":"k"}',
+      kept: '{"token":"t","endable":true,"sessionExpiresAt":5,"passkeyId":"k"}',
+    },
     { name: "with a token alone", stored: '{"token":"t"}', kept: '{"token":"t","endable":false}' },
     { name: "with values of other kinds", stored: '{"token":"t","endable":"yes","sessionExpiresAt":"5","passkeyId":7}', kept: '{"token":"t","endable":false}' },
     { name: "with nulls", stored: '{"token":"t","endable":null,"sessionExpiresAt":null,"passkeyId":null}', kept: '{"token":"t","endable":false}' },
-    { name: "with an end that is none and an empty passkey", stored: '{"token":"t","endable":true,"sessionExpiresAt":0,"passkeyId":""}', kept: '{"token":"t","endable":true}' },
-    { name: "with a broken end and a long passkey", stored: `{"token":"t","endable":true,"sessionExpiresAt":1.5,"passkeyId":"${"k".repeat(201)}"}`, kept: '{"token":"t","endable":true}' },
+    {
+      name: "with an end that is none and an empty passkey",
+      stored: '{"token":"t","endable":true,"sessionExpiresAt":0,"passkeyId":""}',
+      kept: '{"token":"t","endable":true}',
+    },
+    {
+      name: "with a broken end and a long passkey",
+      stored: `{"token":"t","endable":true,"sessionExpiresAt":1.5,"passkeyId":"${"k".repeat(201)}"}`,
+      kept: '{"token":"t","endable":true}',
+    },
   ])("$name is kept as these exact bytes", ({ stored, kept }) => {
     expect(npmBlob(parseNpmBlob(stored))).toBe(kept);
   });
@@ -122,14 +134,23 @@ describe("a placeholder", () => {
     const [, data = ""] = published.split('"data":"');
     const [base64 = ""] = data.split('"');
     const archive = Buffer.from(gunzipSync(new Uint8Array(Buffer.from(base64, "base64")))).toString();
-    expect(archive).toContain(`{\n  "name": "${name}",\n  "version": "0.0.0",\n  "description": "Reserved by Jive: ${name}'s first release is published by its CI pipeline."\n}\n\0`);
-    expect(sent("POST")).toEqual(['[{"type":"github","claims":{"repository":"acme/site","workflow_ref":{"file":"pipeline.yml"},"environment":"latest"},"permissions":["createPackage"]}]']);
+    expect(archive).toContain(
+      `{\n  "name": "${name}",\n  "version": "0.0.0",\n  "description": "Reserved by Jive: ${name}'s first release is published by its CI pipeline."\n}\n\0`,
+    );
+    expect(sent("POST")).toEqual([
+      '[{"type":"github","claims":{"repository":"acme/site","workflow_ref":{"file":"pipeline.yml"},"environment":"latest"},"permissions":["createPackage"]}]',
+    ]);
   });
 
   test("waiting on npm's page answers no passkey id while none is noted, and the noted one after", async () => {
     answer = ({ method }) =>
       method === "PUT" ? text('{"authUrl":"https://www.npmjs.com/auth/cli/1","doneUrl":"https://registry.npmjs.org/-/v1/done?authId=1"}', 401) : NOT_FOUND();
-    const approval = { reason: "npm asks for its security key to publish site's placeholder", rpId: "www.npmjs.com", status: "passkeyApproval", url: "https://www.npmjs.com/auth/cli/1" };
+    const approval = {
+      reason: "npm asks for its security key to publish site's placeholder",
+      rpId: "www.npmjs.com",
+      status: "passkeyApproval",
+      url: "https://www.npmjs.com/auth/cli/1",
+    };
     expect(JSON.stringify(await create("site", "public"))).toBe(JSON.stringify(approval));
     await write("passkeyReference:note", { organization: ORGANIZATION, passkeyId: "key-1" });
     expect(await create("site", "public")).toEqual({ ...approval, passkeyId: "key-1" });
@@ -187,8 +208,18 @@ describe("a removal", () => {
 
   test.each([
     { name: "marked unpublished, with no versions key", document: '{"_rev":"1-a","time":{"unpublished":{}}}', expected: "missing", deletes: 0 },
-    { name: "marked unpublished, with an empty list of versions", document: '{"_rev":"1-a","versions":{},"time":{"unpublished":{"time":"x"}}}', expected: "missing", deletes: 0 },
-    { name: "marked unpublished beside a version", document: '{"_rev":"1-a","versions":{"1.0.0":{}},"time":{"unpublished":{}}}', expected: "removed", deletes: 1 },
+    {
+      name: "marked unpublished, with an empty list of versions",
+      document: '{"_rev":"1-a","versions":{},"time":{"unpublished":{"time":"x"}}}',
+      expected: "missing",
+      deletes: 0,
+    },
+    {
+      name: "marked unpublished beside a version",
+      document: '{"_rev":"1-a","versions":{"1.0.0":{}},"time":{"unpublished":{}}}',
+      expected: "removed",
+      deletes: 1,
+    },
     { name: "with a null mark", document: '{"_rev":"1-a","time":{"unpublished":null}}', expected: "removed", deletes: 1 },
     { name: "with no mark", document: '{"_rev":"1-a","time":{}}', expected: "removed", deletes: 1 },
     { name: "with no times", document: '{"_rev":"1-a"}', expected: "removed", deletes: 1 },
@@ -202,11 +233,18 @@ describe("a removal", () => {
     { name: "error", body: `{"error":"${policy}"}`, reason: "it has too many downloads" },
     { name: "message, with no error", body: `{"message":"${policy}"}`, reason: "it has too many downloads" },
     { name: "message, behind another error", body: `{"error":"no","message":"${policy}"}`, reason: "it answered 405" },
-    { name: "error, with no criteria", body: '{"error":"You can no longer unpublish this package"}', reason: "unpublish policy (https://docs.npmjs.com/policies/unpublish). Nothing changed" },
+    {
+      name: "error, with no criteria",
+      body: '{"error":"You can no longer unpublish this package"}',
+      reason: "unpublish policy (https://docs.npmjs.com/policies/unpublish). Nothing changed",
+    },
     { name: "nothing", body: "{}", reason: "it answered 405" },
     { name: "text that isn't JSON", body: "no", reason: "it answered 405" },
   ])("npm refuses in its $name is refused with that reason", async ({ body, reason }) => {
-    expect(await remove('{"_rev":"1-a","versions":{"1.0.0":{}}}', text(body, 405))).toMatchObject({ status: "refused", reason: expect.stringContaining(reason) });
+    expect(await remove('{"_rev":"1-a","versions":{"1.0.0":{}}}', text(body, 405))).toMatchObject({
+      status: "refused",
+      reason: expect.stringContaining(reason),
+    });
   });
 });
 
@@ -226,7 +264,8 @@ describe("what the component keeps", () => {
       ["resource:release", { packageName: "site", holder: "h" }],
       ["resource:forgetPackage", { packageName: "site", holder: "h" }],
       ["resource:forgetPasskeyApproval", { packageName: "site" }],
-    ] as const) expect(await write(name, args)).toBeNull();
+    ] as const)
+      expect(await write(name, args)).toBeNull();
     expect(await read("passkeyReference:forOrganization", { organization: ORGANIZATION })).toBeNull();
   });
 
@@ -252,7 +291,12 @@ describe("what the component keeps", () => {
     const target = { packageName: "site", repositoryId: "1", repository: { owner: "acme", name: "site" }, environment: "latest" };
     const identity = { organization: ORGANIZATION, connection, owner: "o" };
     const secret = { keyVersion: 1, sealed: "s" };
-    await write("connection:allow", { organization: ORGANIZATION, connection, holder: HOLDER, grants: [{ resourceType: "package", instance: "site", permission: "publish" }] });
+    await write("connection:allow", {
+      organization: ORGANIZATION,
+      connection,
+      holder: HOLDER,
+      grants: [{ resourceType: "package", instance: "site", permission: "publish" }],
+    });
     const install = (fields: Readonly<Record<string, unknown>>) =>
       write("trustData:install", { ...identity, targets: [target], account: "acme-bot", expiresAt: Date.now() + 60_000, secret, ...fields });
     expect(await install({ account: "someone" })).toBeNull();
@@ -294,10 +338,13 @@ describe("npm's security-key page", () => {
     const result = await approveNpmSecurityKey({
       pageUrl: "http://127.0.0.1:1/auth",
       sign: async () => ({ credentialId: "key", signature }),
-      fetch: npmSite(() => text(page), (form) => {
-        forms.push(form);
-        return text(reply);
-      }),
+      fetch: npmSite(
+        () => text(page),
+        (form) => {
+          forms.push(form);
+          return text(reply);
+        },
+      ),
     });
     for (const form of forms) posted.push(await form.text());
     return { result, posted };

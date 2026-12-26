@@ -39,17 +39,21 @@ export class IdTokenRefused extends Data.TaggedError("IdTokenRefused")<{ readonl
 
 const error = (reason: string) => new IdTokenRefused({ reason });
 
-const deployClaims = (claims: unknown) => Effect.gen(function* () {
-  const job = yield* pipe(
-    Schema.decodeUnknownEffect(DeployClaims)(claims),
-    Effect.mapError(() => error("it lacks the required claims for a protected deploy job of the shared pipeline")),
-  );
-  const maybeName = Option.filter(repositoryNameOf(job.repository), ({ owner, name }) =>
-    job.workflow_ref.toLowerCase().startsWith(`${owner}/${name}/`.toLowerCase())
-    && job.workflow_ref.slice(`${owner}/${name}/`.length) === `.github/workflows/${PIPELINE_WORKFLOW_FILE}@${job.ref}`);
-  if (Option.isNone(maybeName)) return yield* error("it isn't from this repository's " + PIPELINE_WORKFLOW_FILE + " on the allowed ref");
-  return { ...job, repositoryName: maybeName.value };
-});
+const deployClaims = (claims: unknown) =>
+  Effect.gen(function* () {
+    const job = yield* pipe(
+      Schema.decodeUnknownEffect(DeployClaims)(claims),
+      Effect.mapError(() => error("it lacks the required claims for a protected deploy job of the shared pipeline")),
+    );
+    const maybeName = Option.filter(
+      repositoryNameOf(job.repository),
+      ({ owner, name }) =>
+        job.workflow_ref.toLowerCase().startsWith(`${owner}/${name}/`.toLowerCase()) &&
+        job.workflow_ref.slice(`${owner}/${name}/`.length) === `.github/workflows/${PIPELINE_WORKFLOW_FILE}@${job.ref}`,
+    );
+    if (Option.isNone(maybeName)) return yield* error("it isn't from this repository's " + PIPELINE_WORKFLOW_FILE + " on the allowed ref");
+    return { ...job, repositoryName: maybeName.value };
+  });
 
 /** GitHub's key set, with jose's caching and cooldown. A key set injected by tests replaces it. */
 export function githubKeySet(url: string): JWTVerifyGetKey {
@@ -59,9 +63,13 @@ export function githubKeySet(url: string): JWTVerifyGetKey {
 const signedNpmDeploy = ({ idToken, keys }: { readonly idToken: string; readonly keys: JWTVerifyGetKey }) =>
   Effect.gen(function* () {
     const verified = yield* Effect.tryPromise({
-      try: () => jwtVerify(idToken, keys, {
-        issuer: GITHUB_ACTIONS_ISSUER, audience: NPM_AUDIENCE, algorithms: ["RS256"], requiredClaims: ["exp"],
-      }),
+      try: () =>
+        jwtVerify(idToken, keys, {
+          issuer: GITHUB_ACTIONS_ISSUER,
+          audience: NPM_AUDIENCE,
+          algorithms: ["RS256"],
+          requiredClaims: ["exp"],
+        }),
       catch: () => error("signature, issuer, audience or expiration could not be verified"),
     });
     return yield* deployClaims(verified.payload);
@@ -99,12 +107,20 @@ export function verifyNpmPublishJob(input: {
     );
     const jive = yield* deployClaims(input.verifiedJiveIdentity);
     const npm = yield* signedNpmDeploy({ idToken: input.idToken, keys: Option.getOrElse(input.maybeKeys, () => githubKeySet(GITHUB_ACTIONS_JWKS_URL)) });
-    if (npm.repository_id !== jive.repository_id || npm.repository_owner_id !== jive.repository_owner_id
-      || npm.repository.toLowerCase() !== jive.repository.toLowerCase()) {
+    if (
+      npm.repository_id !== jive.repository_id ||
+      npm.repository_owner_id !== jive.repository_owner_id ||
+      npm.repository.toLowerCase() !== jive.repository.toLowerCase()
+    ) {
       return yield* error("the two audiences identify different GitHub repositories or owners");
     }
-    if (npm.check_run_id !== jive.check_run_id || npm.run_id !== jive.run_id || npm.run_attempt !== jive.run_attempt
-      || npm.environment !== jive.environment || npm.event_name !== jive.event_name) {
+    if (
+      npm.check_run_id !== jive.check_run_id ||
+      npm.run_id !== jive.run_id ||
+      npm.run_attempt !== jive.run_attempt ||
+      npm.environment !== jive.environment ||
+      npm.event_name !== jive.event_name
+    ) {
       return yield* error("the two audiences identify different GitHub deploy jobs");
     }
     return {

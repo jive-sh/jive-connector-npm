@@ -18,8 +18,7 @@ const PAGE_BYTES = 2_000_000;
  * Whether `account` is a valid npm username for constructing npm's TFA settings URL.
  * Rejects path traversal (`.`, `..`), path/query/fragment characters, whitespace, and oversized strings.
  */
-export const isNpmAccountName = (account: string): boolean =>
-  /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(account);
+export const isNpmAccountName = (account: string): boolean => /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(account);
 
 /**
  * Derives the validated npm TFA / security-key settings URL (`https://www.npmjs.com/settings/<account>/tfa`)
@@ -34,8 +33,7 @@ export const npmTfaSettingsUrl = (account: string): Option.Option<string> => {
 };
 
 /** Clear v1 onboarding instructions for registering the organization passkey via Jive's native OS Passkey Provider. */
-export const npmPasskeySetupInstructions = (organization: string): string =>
-  `Click Add Security Key and choose Jive (${organization})`;
+export const npmPasskeySetupInstructions = (organization: string): string => `Click Add Security Key and choose Jive (${organization})`;
 
 export interface NpmPasskeySetup {
   readonly rpId: typeof NPM_RP_ID;
@@ -75,23 +73,25 @@ const Lenient = Schema.OptionFromOptionalKey(Schema.Unknown);
 const textOf = (longest: number) => Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(longest));
 
 /** The parts of the page's `window.__context__` this answers with. */
-const PageContext = Schema.fromJsonString(Schema.Struct({
-  headerName: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9-]{1,64}$/)),
-  hash: Schema.String.check(Schema.isPattern(/^[^\r\n]{1,200}$/)),
-  context: Schema.Struct({
-    publicKeyCredentialRequestOptions: Schema.Struct({
-      challenge: Schema.String,
-      rpId: Lenient,
-      allowCredentials: Schema.OptionFromOptionalKey(Schema.Array(Schema.Struct({ id: Schema.String }))),
+const PageContext = Schema.fromJsonString(
+  Schema.Struct({
+    headerName: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9-]{1,64}$/)),
+    hash: Schema.String.check(Schema.isPattern(/^[^\r\n]{1,200}$/)),
+    context: Schema.Struct({
+      publicKeyCredentialRequestOptions: Schema.Struct({
+        challenge: Schema.String,
+        rpId: Lenient,
+        allowCredentials: Schema.OptionFromOptionalKey(Schema.Array(Schema.Struct({ id: Schema.String }))),
+      }),
+      csrftoken: textOf(500),
+      action: textOf(2000),
+      originalUrl: Lenient,
+      isTfaEscalation: Lenient,
+      isNewPublishAuthEscalation: Lenient,
+      isNewPasswordResetFlowEscalation: Lenient,
     }),
-    csrftoken: textOf(500),
-    action: textOf(2000),
-    originalUrl: Lenient,
-    isTfaEscalation: Lenient,
-    isNewPublishAuthEscalation: Lenient,
-    isNewPasswordResetFlowEscalation: Lenient,
   }),
-}));
+);
 
 interface Ceremony {
   readonly headerName: string;
@@ -155,8 +155,7 @@ export const rawEcdsaToDer = (raw: Uint8Array): Uint8Array => {
   return out;
 };
 
-const splitSetCookieHeader = (header: string): ReadonlyArray<string> =>
-  header.split(/,(?=\s*[^=;\s,]+=)/);
+const splitSetCookieHeader = (header: string): ReadonlyArray<string> => header.split(/,(?=\s*[^=;\s,]+=)/);
 
 const extractCookieHeader = (headers: Headers): Option.Option<string> => {
   const raw =
@@ -211,7 +210,7 @@ const jsonObjectAt = (source: string, start: number): Option.Option<string> => {
       if (char === quote) mode = "code";
       continue;
     }
-    if (char === "\"" || char === "'") {
+    if (char === '"' || char === "'") {
       mode = "string";
       quote = char;
       continue;
@@ -239,46 +238,54 @@ const contextIn = (html: string): Option.Option<string> => {
 const isBoolean = (value: unknown): value is boolean => typeof value === "boolean";
 
 /** What the page asks a security key for, or none when any of it is missing or isn't what npm's page holds. */
-const ceremonyIn = (html: string): Option.Option<Ceremony> => pipe(
-  contextIn(html),
-  Option.flatMap(Schema.decodeUnknownOption(PageContext)),
-  Option.flatMap(({ headerName, hash, context }) => {
-    const { publicKeyCredentialRequestOptions: request, action, csrftoken, originalUrl } = context;
-    const maybeChallenge = Option.filter(bytesOfBase64Url(request.challenge), ({ length }) => length >= 16 && length <= 128);
-    return Option.map(maybeChallenge, (challenge) => ({
-      headerName,
-      hash,
-      challenge,
-      maybeRpId: Option.filter(request.rpId, (rpId): rpId is string => typeof rpId === "string" && rpId.length > 0 && rpId.length <= 200),
-      maybeAllowed: Option.map(request.allowCredentials, (allowed) => allowed.map(({ id }) => id)),
-      action,
-      csrftoken,
-      maybeOriginalUrl: Option.filter(originalUrl, (url): url is string => typeof url === "string" && url.length <= 2000),
-      flags: Record.getSomes({
-        isTfaEscalation: Option.filter(context.isTfaEscalation, isBoolean),
-        isNewPublishAuthEscalation: Option.filter(context.isNewPublishAuthEscalation, isBoolean),
-        isNewPasswordResetFlowEscalation: Option.filter(context.isNewPasswordResetFlowEscalation, isBoolean),
-      }),
-    }));
-  }),
-);
+const ceremonyIn = (html: string): Option.Option<Ceremony> =>
+  pipe(
+    contextIn(html),
+    Option.flatMap(Schema.decodeUnknownOption(PageContext)),
+    Option.flatMap(({ headerName, hash, context }) => {
+      const { publicKeyCredentialRequestOptions: request, action, csrftoken, originalUrl } = context;
+      const maybeChallenge = Option.filter(bytesOfBase64Url(request.challenge), ({ length }) => length >= 16 && length <= 128);
+      return Option.map(maybeChallenge, (challenge) => ({
+        headerName,
+        hash,
+        challenge,
+        maybeRpId: Option.filter(request.rpId, (rpId): rpId is string => typeof rpId === "string" && rpId.length > 0 && rpId.length <= 200),
+        maybeAllowed: Option.map(request.allowCredentials, (allowed) => allowed.map(({ id }) => id)),
+        action,
+        csrftoken,
+        maybeOriginalUrl: Option.filter(originalUrl, (url): url is string => typeof url === "string" && url.length <= 2000),
+        flags: Record.getSomes({
+          isTfaEscalation: Option.filter(context.isTfaEscalation, isBoolean),
+          isNewPublishAuthEscalation: Option.filter(context.isNewPublishAuthEscalation, isBoolean),
+          isNewPasswordResetFlowEscalation: Option.filter(context.isNewPasswordResetFlowEscalation, isBoolean),
+        }),
+      }));
+    }),
+  );
 
 /** A key's answer as npm's own page posts it. No user handle goes with it, which is null there. */
-const encodeResponse = Schema.encodeSync(Schema.Struct({
-  clientDataJSON: Schema.String,
-  authenticatorData: Schema.String,
-  signature: Schema.String,
-  userHandle: Schema.OptionFromNullOr(Schema.String),
-}));
+const encodeResponse = Schema.encodeSync(
+  Schema.Struct({
+    clientDataJSON: Schema.String,
+    authenticatorData: Schema.String,
+    signature: Schema.String,
+    userHandle: Schema.OptionFromNullOr(Schema.String),
+  }),
+);
 
 const Json = Schema.fromJsonString(Schema.Unknown);
 const Errors = Schema.Struct({ errorCount: Schema.Number });
 /** Whether npm's answer to the form is JSON that counts no error. */
-const accepts = (answer: string): boolean => Option.exists(Schema.decodeUnknownOption(Json)(answer), (parsed) =>
-  !Option.exists(Schema.decodeUnknownOption(Errors)(parsed), ({ errorCount }) => errorCount > 0));
+const accepts = (answer: string): boolean =>
+  Option.exists(
+    Schema.decodeUnknownOption(Json)(answer),
+    (parsed) => !Option.exists(Schema.decodeUnknownOption(Errors)(parsed), ({ errorCount }) => errorCount > 0),
+  );
 
 const challenged = (response: Response, html: string): boolean =>
-  response.status === 403 || response.status === 503 || response.headers.has("cf-mitigated") ||
+  response.status === 403 ||
+  response.status === 503 ||
+  response.headers.has("cf-mitigated") ||
   (html.includes("Just a moment") && !html.includes("window.__context__"));
 
 /**
@@ -296,8 +303,10 @@ export const approveNpmSecurityKey = async (input: {
   if (!allowedPage(page)) return unavailable("npm's security-key page is not on www.npmjs.com");
   // Called by a name of its own: a runtime's fetch refuses to be called as another object's method.
   const { fetch: send } = input;
-  const maybeResponse = await send(page, { redirect: "manual", signal: AbortSignal.timeout(20_000), headers: { accept: "text/html" } })
-    .then((answered) => Option.some(answered), () => Option.none<Response>());
+  const maybeResponse = await send(page, { redirect: "manual", signal: AbortSignal.timeout(20_000), headers: { accept: "text/html" } }).then(
+    (answered) => Option.some(answered),
+    () => Option.none<Response>(),
+  );
   if (Option.isNone(maybeResponse)) return unavailable("npm's security-key page could not be read");
   const response = maybeResponse.value;
   const html = await response.text().catch(() => "");
@@ -308,12 +317,14 @@ export const approveNpmSecurityKey = async (input: {
   const ceremony = maybeCeremony.value;
   const rpId = Option.getOrElse(ceremony.maybeRpId, () => page.hostname);
   try {
-    const clientDataJSON = bytesOf(JSON.stringify({
-      type: "webauthn.get",
-      challenge: toBase64Url(ceremony.challenge),
-      origin: page.origin,
-      crossOrigin: false,
-    }));
+    const clientDataJSON = bytesOf(
+      JSON.stringify({
+        type: "webauthn.get",
+        challenge: toBase64Url(ceremony.challenge),
+        origin: page.origin,
+        crossOrigin: false,
+      }),
+    );
     const authenticatorData = concat([await sha256(bytesOf(rpId)), new Uint8Array([0x05, 0, 0, 0, 0])]);
     const signed = await input.sign(concat([authenticatorData, await sha256(clientDataJSON)]));
     if (Option.exists(ceremony.maybeAllowed, (allowed) => !allowed.includes(signed.credentialId))) {

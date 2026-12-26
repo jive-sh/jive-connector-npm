@@ -11,17 +11,33 @@ const requestId = v.id("trustRequests");
 const requestArgs = { ...trustSetupArgs, requestId };
 const connectionArgs = { organization: v.string(), connection: v.string() };
 const packageRow = async (ctx: QueryCtx, name: string) =>
-  Option.fromNullOr(await ctx.db.query("packages").withIndex("by_package_name", (q) => q.eq("packageName", name)).unique());
+  Option.fromNullOr(
+    await ctx.db
+      .query("packages")
+      .withIndex("by_package_name", (q) => q.eq("packageName", name))
+      .unique(),
+  );
 const reservationRow = async (ctx: QueryCtx, name: string) =>
-  Option.fromNullOr(await ctx.db.query("packageReservations").withIndex("by_package_name", (q) => q.eq("packageName", name)).unique());
+  Option.fromNullOr(
+    await ctx.db
+      .query("packageReservations")
+      .withIndex("by_package_name", (q) => q.eq("packageName", name))
+      .unique(),
+  );
 
 /**
  * Trust setup runs outside the connector's own gate, so it checks what the gate would: the organization's own npm
  * connection, serving packages. A connection stored before resources could be checked serves every type.
  */
 function allowsPackageTrust(row: Doc<"connections">, organization: string) {
-  return row.organization === organization && row.system === "npm" && !Option.contains(Option.fromUndefinedOr(row.shared), true) &&
-    Option.getOrElse(Option.fromUndefinedOr(row.resources), () => EVERY_RESOURCE_TYPE).some(({ provider, resourceType }) => provider === packageRegistry.kind && resourceType === "package");
+  return (
+    row.organization === organization &&
+    row.system === "npm" &&
+    !Option.contains(Option.fromUndefinedOr(row.shared), true) &&
+    Option.getOrElse(Option.fromUndefinedOr(row.resources), () => EVERY_RESOURCE_TYPE).some(
+      ({ provider, resourceType }) => provider === packageRegistry.kind && resourceType === "package",
+    )
+  );
 }
 
 /** The organization's own npm connection of that id, if it serves packages. */
@@ -39,30 +55,48 @@ async function isBoundElsewhere(ctx: QueryCtx, target: TrustTarget) {
 
 /** Whether the grant lets its holder publish exactly this package. One limited to an organization or a lasting id is not such a grant. */
 const grantsPublishing = (grant: Doc<"grants">, packageName: string) =>
-  grant.resourceType === "package" && grant.permission === "publish" && grant.names === "resource" && grant.instance === packageName &&
-  Option.isNone(Option.fromUndefinedOr(grant.organization)) && Option.isNone(Option.fromUndefinedOr(grant.immutableId));
+  grant.resourceType === "package" &&
+  grant.permission === "publish" &&
+  grant.names === "resource" &&
+  grant.instance === packageName &&
+  Option.isNone(Option.fromUndefinedOr(grant.organization)) &&
+  Option.isNone(Option.fromUndefinedOr(grant.immutableId));
 
 const grantsOf = (ctx: QueryCtx, connection: Id<"connections">, holder: string) =>
-  ctx.db.query("grants").withIndex("by_connection_and_holder", (q) => q.eq("connection", connection).eq("holder", holder)).collect();
+  ctx.db
+    .query("grants")
+    .withIndex("by_connection_and_holder", (q) => q.eq("connection", connection).eq("holder", holder))
+    .collect();
 
 async function exactTargets(ctx: QueryCtx, args: { organization: string; connection: string; targets: TrustTarget[] }) {
   const maybeConnection = await trustedConnection(ctx, args);
   if (Option.isNone(maybeConnection)) return [];
   const connection = maybeConnection.value;
-  const results = await Promise.all(args.targets.map(async (target) => {
-    if (!isPackageName(target.packageName) || !/^\d{1,20}$/.test(target.repositoryId) ||
-      !/^[\w.-]+$/.test(target.repository.owner) || !/^[\w.-]+$/.test(target.repository.name) ||
-      !/^[\w.-]+$/.test(target.environment) ||
-      (!connection.reach.includes("*") && !connection.reach.includes(target.repository.owner.toLowerCase()))) return [];
-    const grants = await grantsOf(ctx, connection._id, `repository:${target.repositoryId}`);
-    if (!grants.some((grant) => grantsPublishing(grant, target.packageName)) || await isBoundElsewhere(ctx, target)) return [];
-    const maybePublishers = Option.flatMap(await packageRow(ctx, target.packageName), (row) => Option.fromUndefinedOr(row.verifiedPublishers));
-    const verified = Option.exists(maybePublishers, (publishers) => publishers.some((publisher) =>
-      publisher.repository.owner.toLowerCase() === target.repository.owner.toLowerCase() &&
-      publisher.repository.name.toLowerCase() === target.repository.name.toLowerCase() &&
-      publisher.environment === target.environment));
-    return [{ ...target, verified }];
-  }));
+  const results = await Promise.all(
+    args.targets.map(async (target) => {
+      if (
+        !isPackageName(target.packageName) ||
+        !/^\d{1,20}$/.test(target.repositoryId) ||
+        !/^[\w.-]+$/.test(target.repository.owner) ||
+        !/^[\w.-]+$/.test(target.repository.name) ||
+        !/^[\w.-]+$/.test(target.environment) ||
+        (!connection.reach.includes("*") && !connection.reach.includes(target.repository.owner.toLowerCase()))
+      )
+        return [];
+      const grants = await grantsOf(ctx, connection._id, `repository:${target.repositoryId}`);
+      if (!grants.some((grant) => grantsPublishing(grant, target.packageName)) || (await isBoundElsewhere(ctx, target))) return [];
+      const maybePublishers = Option.flatMap(await packageRow(ctx, target.packageName), (row) => Option.fromUndefinedOr(row.verifiedPublishers));
+      const verified = Option.exists(maybePublishers, (publishers) =>
+        publishers.some(
+          (publisher) =>
+            publisher.repository.owner.toLowerCase() === target.repository.owner.toLowerCase() &&
+            publisher.repository.name.toLowerCase() === target.repository.name.toLowerCase() &&
+            publisher.environment === target.environment,
+        ),
+      );
+      return [{ ...target, verified }];
+    }),
+  );
   return results.flat();
 }
 
@@ -78,21 +112,30 @@ export const ensureAuditedGrants = mutation({
   returns: v.number(),
   handler: async (ctx, args) => {
     const maybeAccount = await trustedConnection(ctx, args);
-    if (Option.isNone(maybeAccount) ||
-      args.targets.length > 80 || new Set(args.targets.map(({ packageName }) => packageName)).size !== args.targets.length) {
+    if (Option.isNone(maybeAccount) || args.targets.length > 80 || new Set(args.targets.map(({ packageName }) => packageName)).size !== args.targets.length) {
       throw new Error("The audited npm package grants are unavailable.");
     }
     const account = maybeAccount.value;
     let count = 0;
     for (const target of args.targets) {
-      if (!isPackageName(target.packageName) || !/^\d{1,20}$/.test(target.repositoryId) ||
-        (!account.reach.includes("*") && !account.reach.includes(target.repository.owner.toLowerCase()))) {
+      if (
+        !isPackageName(target.packageName) ||
+        !/^\d{1,20}$/.test(target.repositoryId) ||
+        (!account.reach.includes("*") && !account.reach.includes(target.repository.owner.toLowerCase()))
+      ) {
         throw new Error("The audited npm package is outside the connection's scope.");
       }
       if (await isBoundElsewhere(ctx, target)) throw new Error("An audited npm package is bound to a different repository.");
       const holder = `repository:${target.repositoryId}`;
       if ((await grantsOf(ctx, account._id, holder)).some((grant) => grantsPublishing(grant, target.packageName))) continue;
-      await ctx.db.insert("grants", { connection: account._id, holder, resourceType: "package", instance: target.packageName, permission: "publish", names: "resource" });
+      await ctx.db.insert("grants", {
+        connection: account._id,
+        holder,
+        resourceType: "package",
+        instance: target.packageName,
+        permission: "publish",
+        names: "resource",
+      });
       count++;
     }
     return count;
@@ -103,7 +146,10 @@ export const ensureAuditedGrants = mutation({
 const isFirstRelease = (request: Pick<Doc<"trustRequests">, "firstRelease">): boolean => Option.isSome(Option.fromUndefinedOr(request.firstRelease));
 
 async function activeRequest(ctx: QueryCtx, asked: Pick<Doc<"trustRequests">, "organization" | "firstRelease">) {
-  const rows = await ctx.db.query("trustRequests").withIndex("by_organization", (q) => q.eq("organization", asked.organization)).collect();
+  const rows = await ctx.db
+    .query("trustRequests")
+    .withIndex("by_organization", (q) => q.eq("organization", asked.organization))
+    .collect();
   return Arr.findFirst(rows, (row) => isFirstRelease(row) === isFirstRelease(asked) && row.expiresAt > Date.now());
 }
 
@@ -145,8 +191,15 @@ export const lock = internalMutation({
   args: { ...requestArgs, leaseId: v.string() },
   handler: async (ctx, args) => {
     const now = Date.now();
-    const maybeRow = Option.filter(Option.fromNullOr(await ctx.db.get(args.requestId)), (row) => row.owner === args.owner && row.connection === args.connection &&
-      row.organization === args.organization && isFirstRelease(row) === isFirstRelease(args) && row.expiresAt > now);
+    const maybeRow = Option.filter(
+      Option.fromNullOr(await ctx.db.get(args.requestId)),
+      (row) =>
+        row.owner === args.owner &&
+        row.connection === args.connection &&
+        row.organization === args.organization &&
+        isFirstRelease(row) === isFirstRelease(args) &&
+        row.expiresAt > now,
+    );
     if (Option.isNone(maybeRow)) return;
     const row = maybeRow.value;
     if (isLeased(row, now)) return { locked: false as const, account: row.account, count: row.targets.length };
@@ -170,10 +223,11 @@ export const remove = internalMutation({
   args: { requestId, leaseId: v.optional(v.string()) },
   handler: async (ctx, args) => {
     // Without a lease only a request that is over may go: it expired, and nobody is working on it.
-    const mayRemove = (row: Doc<"trustRequests">) => Option.match(Option.fromUndefinedOr(args.leaseId), {
-      onNone: () => row.expiresAt <= Date.now() && !isLeased(row, Date.now()),
-      onSome: (leaseId) => holds(row, leaseId),
-    });
+    const mayRemove = (row: Doc<"trustRequests">) =>
+      Option.match(Option.fromUndefinedOr(args.leaseId), {
+        onNone: () => row.expiresAt <= Date.now() && !isLeased(row, Date.now()),
+        onSome: (leaseId) => holds(row, leaseId),
+      });
     const maybeRow = Option.filter(Option.fromNullOr(await ctx.db.get(args.requestId)), mayRemove);
     if (Option.isNone(maybeRow)) return;
     await ctx.db.delete(maybeRow.value._id);
@@ -191,7 +245,10 @@ export const record = internalMutation({
     const now = Date.now();
     const isOther = ({ environment }: { readonly environment: string }) => environment !== target.environment;
     const publishers = Option.match(maybeExisting, { onNone: () => [], onSome: (row) => row.trustedPublishers }).filter(isOther);
-    const verified = Option.getOrElse(Option.flatMap(maybeExisting, (row) => Option.fromUndefinedOr(row.verifiedPublishers)), () => []).filter(isOther);
+    const verified = Option.getOrElse(
+      Option.flatMap(maybeExisting, (row) => Option.fromUndefinedOr(row.verifiedPublishers)),
+      () => [],
+    ).filter(isOther);
     const patch = {
       trustedPublishers: [...publishers, { environment: target.environment, registeredAt: now }],
       verifiedPublishers: [...verified, { repository: target.repository, environment: target.environment, registeredAt: now }],

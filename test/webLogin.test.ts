@@ -10,24 +10,31 @@ test("npm's browser login keeps polling information away from the approval link 
   let redirected = false;
   let polls = 0;
   let ended = false;
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
-    const url = new URL(request.url);
-    if (request.method === "POST" && url.pathname === "/-/v1/login") {
-      expect(headerOf(request, "npm-auth-type")).toEqual(Option.some("web"));
-      return Response.json({ loginUrl: "https://www.npmjs.com/login?next=fixture", doneUrl: foreign ? "https://wrong.example/-/done" : `${url.origin}/-/done` });
-    }
-    if (request.method === "GET" && url.pathname === "/-/done") {
-      if (redirect) return Response.redirect(new URL("/-/redirected", url), 302);
-      polls++;
-      return polls === 1 ? empty(202, { "retry-after": "7" }) : Response.json({ token });
-    }
-    if (url.pathname === "/-/redirected") redirected = true;
-    if (request.method === "DELETE" && url.pathname === `/-/user/token/${token}`) {
-      ended = Option.contains(headerOf(request, "authorization"), `Bearer ${token}`);
-      return empty(204);
-    }
-    return empty(404);
-  } });
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const url = new URL(request.url);
+      if (request.method === "POST" && url.pathname === "/-/v1/login") {
+        expect(headerOf(request, "npm-auth-type")).toEqual(Option.some("web"));
+        return Response.json({
+          loginUrl: "https://www.npmjs.com/login?next=fixture",
+          doneUrl: foreign ? "https://wrong.example/-/done" : `${url.origin}/-/done`,
+        });
+      }
+      if (request.method === "GET" && url.pathname === "/-/done") {
+        if (redirect) return Response.redirect(new URL("/-/redirected", url), 302);
+        polls++;
+        return polls === 1 ? empty(202, { "retry-after": "7" }) : Response.json({ token });
+      }
+      if (url.pathname === "/-/redirected") redirected = true;
+      if (request.method === "DELETE" && url.pathname === `/-/user/token/${token}`) {
+        ended = Option.contains(headerOf(request, "authorization"), `Bearer ${token}`);
+        return empty(204);
+      }
+      return empty(404);
+    },
+  });
   const registryUrl = server.url.origin;
   try {
     foreign = true;
@@ -81,18 +88,23 @@ test("an approval page is npm's own, or this machine's for a registry on it, and
   expect(webApprovalOf(page, done, registry)).toEqual(Option.some({ page, poll: done }));
   expect(webApprovalOf(`${local}/auth`, `${local}/-/done`, local)).toEqual(Option.some({ page: `${local}/auth`, poll: `${local}/-/done` }));
   for (const [pageUrl, resultUrl] of [
-    ["https://evil.example/auth/cli/1", done], [`${local}/auth`, done], ["https://user@www.npmjs.com/auth", done], [`${page}#x`, done], ["nowhere", done],
-    [page, "https://evil.example/-/v1/done"], [page, `${registry}/other`], [page, "nowhere"], [`${page}?${"x".repeat(4096)}`, done],
-  ] as const) expect(webApprovalOf(pageUrl, resultUrl, registry)).toEqual(Option.none());
-  for (const wrong of ["http://registry.npmjs.org", "https://user:pass@registry.npmjs.org"]) expect(() => webApprovalOf(page, done, wrong)).toThrow("The npm registry URL is unavailable.");
+    ["https://evil.example/auth/cli/1", done],
+    [`${local}/auth`, done],
+    ["https://user@www.npmjs.com/auth", done],
+    [`${page}#x`, done],
+    ["nowhere", done],
+    [page, "https://evil.example/-/v1/done"],
+    [page, `${registry}/other`],
+    [page, "nowhere"],
+    [`${page}?${"x".repeat(4096)}`, done],
+  ] as const)
+    expect(webApprovalOf(pageUrl, resultUrl, registry)).toEqual(Option.none());
+  for (const wrong of ["http://registry.npmjs.org", "https://user:pass@registry.npmjs.org"])
+    expect(() => webApprovalOf(page, done, wrong)).toThrow("The npm registry URL is unavailable.");
 });
 
 test("a registry outage or rate limit while npm's sign-in is open keeps the login waiting", async () => {
-  const answers = [
-    new Response("busy", { status: 503 }),
-    empty(429, { "retry-after": "10" }),
-    Response.json({ token: "npm_fixture_ephemeral_session" }),
-  ];
+  const answers = [new Response("busy", { status: 503 }), empty(429, { "retry-after": "10" }), Response.json({ token: "npm_fixture_ephemeral_session" })];
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Option.getOrElse(Option.fromUndefinedOr(answers.shift()), () => empty(404)) });
   const deviceCode = JSON.stringify({ poll: `${server.url.origin}/-/v1/done?sessionId=fixture`, startedAt: Date.now() });
   try {

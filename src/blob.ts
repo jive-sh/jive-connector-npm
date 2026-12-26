@@ -15,23 +15,31 @@ export interface NpmBlob {
 }
 
 /** The sealed text. Organizations hold these bytes, so its keys and their order stay as they are, and a key without a value is left out. */
-const encodeBlob = Schema.encodeSync(Schema.fromJsonString(Schema.Struct({
-  token: Schema.String,
-  endable: Schema.Boolean,
-  sessionExpiresAt: Schema.OptionFromOptionalKey(Schema.Number),
-  passkeyId: Schema.OptionFromOptionalKey(Schema.String),
-})));
+const encodeBlob = Schema.encodeSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      token: Schema.String,
+      endable: Schema.Boolean,
+      sessionExpiresAt: Schema.OptionFromOptionalKey(Schema.Number),
+      passkeyId: Schema.OptionFromOptionalKey(Schema.String),
+    }),
+  ),
+);
 
 export const npmBlob = ({ token, endable, maybeSessionExpiresAt, maybePasskeyId }: NpmBlob): string =>
   encodeBlob({ token, endable, sessionExpiresAt: maybeSessionExpiresAt, passkeyId: maybePasskeyId });
 
 /** A blob as anyone may have written it: whatever isn't the token is read only when it is what `npmBlob` writes. */
-const decodeBlob = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Struct({
-  token: Schema.String,
-  endable: Schema.OptionFromOptionalKey(Schema.Unknown),
-  sessionExpiresAt: Schema.OptionFromOptionalKey(Schema.Unknown),
-  passkeyId: Schema.OptionFromOptionalKey(Schema.Unknown),
-})));
+const decodeBlob = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      token: Schema.String,
+      endable: Schema.OptionFromOptionalKey(Schema.Unknown),
+      sessionExpiresAt: Schema.OptionFromOptionalKey(Schema.Unknown),
+      passkeyId: Schema.OptionFromOptionalKey(Schema.Unknown),
+    }),
+  ),
+);
 const isEnd = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 const isPasskeyId = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 200;
 

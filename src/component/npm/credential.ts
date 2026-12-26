@@ -12,11 +12,14 @@ export const NPM_SESSION_MINUTES = 120;
  * permission (https://docs.npmjs.com/cli/v12/commands/npm-login), so its session covers each type, and so did every
  * connection stored before resources could be checked.
  */
-export const EVERY_RESOURCE_TYPE: ReadonlyArray<ResourceTypeRef> = Object.keys(packageRegistry.resourceTypes)
-  .map((resourceType) => ({ provider: packageRegistry.kind, resourceType }));
+export const EVERY_RESOURCE_TYPE: ReadonlyArray<ResourceTypeRef> = Object.keys(packageRegistry.resourceTypes).map((resourceType) => ({
+  provider: packageRegistry.kind,
+  resourceType,
+}));
 
 /** What a sign-in asks npm for, whichever types are checked: npm's browser login has nothing narrower to ask for. */
 export const credentialFor = (): { readonly request: SystemRequest; readonly warning: string } => ({
   request: { scopes: [], parameters: {} },
-  warning: "This two-hour session acts as your npm account, with its permissions on packages and organizations, including any rights to publish packages, change who can publish them or unpublish them. npm may ask for your security key before a change.",
+  warning:
+    "This two-hour session acts as your npm account, with its permissions on packages and organizations, including any rights to publish packages, change who can publish them or unpublish them. npm may ask for your security key before a change.",
 });

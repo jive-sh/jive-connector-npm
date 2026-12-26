@@ -7,9 +7,11 @@ import type { TrustedPublisherClaims } from "./validators";
  * from any named one, since it admits every job.
  */
 export function sameClaims(a: TrustedPublisherClaims, b: TrustedPublisherClaims): boolean {
-  return a.provider === b.provider
-    && a.repository.owner.toLowerCase() === b.repository.owner.toLowerCase()
-    && a.repository.name.toLowerCase() === b.repository.name.toLowerCase()
-    && a.workflowFile === b.workflowFile
-    && Equal.equals(Option.fromUndefinedOr(a.environment), Option.fromUndefinedOr(b.environment));
+  return (
+    a.provider === b.provider &&
+    a.repository.owner.toLowerCase() === b.repository.owner.toLowerCase() &&
+    a.repository.name.toLowerCase() === b.repository.name.toLowerCase() &&
+    a.workflowFile === b.workflowFile &&
+    Equal.equals(Option.fromUndefinedOr(a.environment), Option.fromUndefinedOr(b.environment))
+  );
 }

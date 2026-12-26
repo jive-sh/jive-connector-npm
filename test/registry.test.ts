@@ -66,16 +66,16 @@ const registry = {
 const trustOf = (name: string): ReadonlyArray<TrustConfig> => Option.getOrElse(Option.fromUndefinedOr(registry.trust.get(name)), () => []);
 
 /** npm's answer when a write must be answered with the account's security key: the page and its done address, and no one-time-password header. */
-const secondFactorChallenge = () => json({ authUrl: "https://www.npmjs.com/auth/cli/approve-1", doneUrl: "https://registry.npmjs.org/-/v1/done?authId=1" }, 401);
+const secondFactorChallenge = () =>
+  json({ authUrl: "https://www.npmjs.com/auth/cli/approve-1", doneUrl: "https://registry.npmjs.org/-/v1/done?authId=1" }, 401);
 
 function packument(name: string): Response {
   const maybeMaintainers = Option.fromUndefinedOr(registry.maintainers.get(name));
   if (Option.isNone(maybeMaintainers)) return json({ error: "Not found" }, 404);
   const through = Option.getOrElse(Option.fromUndefinedOr(registry.publishedThrough.get(name)), () => []);
-  const versions = Object.fromEntries(through.map((id, index) => [
-    `1.0.${index}`,
-    { _npmUser: { name: "GitHub Actions", trustedPublisher: { id: "github", oidcConfigId: id } } },
-  ]));
+  const versions = Object.fromEntries(
+    through.map((id, index) => [`1.0.${index}`, { _npmUser: { name: "GitHub Actions", trustedPublisher: { id: "github", oidcConfigId: id } } }]),
+  );
   return json({ name, maintainers: maybeMaintainers.value.map((maintainer) => ({ name: maintainer })), "dist-tags": {}, versions });
 }
 
@@ -87,7 +87,10 @@ function trust(method: string, name: string, segments: ReadonlyArray<string>, bo
     const id = at(segments, 4);
     registry.deletes.push(id);
     if (!trustOf(name).some((config) => config.id === id)) return json({ error: "Not found" }, 404);
-    registry.trust.set(name, trustOf(name).filter((config) => config.id !== id));
+    registry.trust.set(
+      name,
+      trustOf(name).filter((config) => config.id !== id),
+    );
     return empty(204);
   }
   const sent = bodyOf(Schema.Array(Publisher), body);
@@ -121,7 +124,12 @@ beforeAll(async () => {
   await pushRegistryApp({ NPM_REGISTRY_URL: server.url.origin, CONNECTION_KEY: `1:${Buffer.alloc(32, 7).toString("base64")}` });
   // A test can't approve npm's browser login, so it stores its token the way the device sign-in stores that login's session.
   const blob = npmBlob({ token: TOKEN, endable: false, maybeSessionExpiresAt: Option.some(Date.now() + SESSION_MS), maybePasskeyId: Option.none() });
-  const connected = await run("connection:connect", { organization: ORGANIZATION, reach: ["*"], requested: [{ provider: "package-registry", resourceType: "package" }], blob });
+  const connected = await run("connection:connect", {
+    organization: ORGANIZATION,
+    reach: ["*"],
+    requested: [{ provider: "package-registry", resourceType: "package" }],
+    blob,
+  });
   ({ connection } = Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("connected"), connection: Schema.String }))(connected));
 }, TIMEOUT);
 
@@ -135,25 +143,36 @@ describe("packages.create, against a fake registry", () => {
   const ensure = async (packageName: string, codeRepositoryId: string) => {
     const holder = `repository:${codeRepositoryId}`;
     if (!granted.has(holder)) {
-      await run("connection:allow", { organization: ORGANIZATION, connection, holder, grants: [{ resourceType: "package", instance: "*", permission: "publish" }] });
+      await run("connection:allow", {
+        organization: ORGANIZATION,
+        connection,
+        holder,
+        grants: [{ resourceType: "package", instance: "*", permission: "publish" }],
+      });
       granted.add(holder);
     }
     return await run("packages:create", {
       connection,
       caller: { organization: ORGANIZATION, holder },
-      spec: { name: packageName, access: "public", publishers: [{ repository: { owner: "jive-sh", name: "example" }, workflowFile: "pipeline.yml", environment: "latest" }] },
+      spec: {
+        name: packageName,
+        access: "public",
+        publishers: [{ repository: { owner: "jive-sh", name: "example" }, workflowFile: "pipeline.yml", environment: "latest" }],
+      },
     });
   };
   const ready = (name: string) => ({ status: "ready", resource: expect.objectContaining({ id: name, name }) });
   /** A package the account maintains, with that publisher already registered. */
   function maintainedWithPublisher(packageName: string, id: string) {
     registry.maintainers.set(packageName, [USERNAME]);
-    registry.trust.set(packageName, [{
-      id,
-      type: "github",
-      claims: { repository: "jive-sh/example", workflow_ref: { file: "pipeline.yml" }, environment: "latest" },
-      permissions: ["createPackage"],
-    }]);
+    registry.trust.set(packageName, [
+      {
+        id,
+        type: "github",
+        claims: { repository: "jive-sh/example", workflow_ref: { file: "pipeline.yml" }, environment: "latest" },
+        permissions: ["createPackage"],
+      },
+    ]);
   }
   /** The same, and a version was published through it. */
   function publishedThrough(packageName: string, id: string) {
@@ -161,109 +180,150 @@ describe("packages.create, against a fake registry", () => {
     registry.publishedThrough.set(packageName, [id]);
   }
 
-  test("a new package answers passkeyApproval with npm's page, publishing nothing, and releases its claim", async () => {
-    const packageName = "@jive-sh/ensure-new";
-    const passkeyApproval = {
-      status: "passkeyApproval",
-      reason: `npm asks for its security key to publish ${packageName}'s placeholder`,
-      url: "https://www.npmjs.com/auth/cli/approve-1",
-      rpId: "www.npmjs.com",
-    };
-    expect(await ensure(packageName, "repo-1")).toEqual(passkeyApproval);
-    // Not inProgress: the first call released its claim.
-    expect(await ensure(packageName, "repo-1")).toEqual(passkeyApproval);
-    expect(registry.publishes.has(packageName)).toBe(false);
-  }, TIMEOUT);
+  test(
+    "a new package answers passkeyApproval with npm's page, publishing nothing, and releases its claim",
+    async () => {
+      const packageName = "@jive-sh/ensure-new";
+      const passkeyApproval = {
+        status: "passkeyApproval",
+        reason: `npm asks for its security key to publish ${packageName}'s placeholder`,
+        url: "https://www.npmjs.com/auth/cli/approve-1",
+        rpId: "www.npmjs.com",
+      };
+      expect(await ensure(packageName, "repo-1")).toEqual(passkeyApproval);
+      // Not inProgress: the first call released its claim.
+      expect(await ensure(packageName, "repo-1")).toEqual(passkeyApproval);
+      expect(registry.publishes.has(packageName)).toBe(false);
+    },
+    TIMEOUT,
+  );
 
-  test("a new package becomes ready when npm does not ask for the security key, and no npm-otp is sent", async () => {
-    const packageName = "@jive-sh/ensure-answered";
-    registry.securityKeyRequired = false;
-    expect(await ensure(packageName, "repo-answered")).toEqual(ready(packageName));
-    const document = bodyOf(Published, Option.getOrThrow(Option.fromUndefinedOr(registry.publishes.get(packageName))));
-    expect(document["dist-tags"]).toEqual({ latest: "0.0.0" });
-    expect(document.access).toBe("public");
-    const attachment = Option.getOrThrow(Record.get(document._attachments, `${packageName}-0.0.0.tgz`));
-    const tarball = Buffer.from(attachment.data, "base64");
-    expect(attachment.length).toBe(tarball.length);
-    const { dist } = Option.getOrThrow(Record.get(document.versions, "0.0.0"));
-    expect(dist.integrity).toBe(`sha512-${createHash("sha512").update(tarball).digest("base64")}`);
-    expect(dist.shasum).toBe(createHash("sha1").update(tarball).digest("hex"));
-    const untar = Bun.spawnSync(["tar", "-xzOf", "-", "package/package.json"], { stdin: tarball, stderr: "pipe" });
-    expect(untar.exitCode, untar.stderr.toString()).toBe(0);
-    expect(JSON.parse(untar.stdout.toString())).toMatchObject({ name: packageName, version: "0.0.0" });
-    expect(registry.trustRequests).toContainEqual([{
-      type: "github",
-      claims: { repository: "jive-sh/example", workflow_ref: { file: "pipeline.yml" }, environment: "latest" },
-      permissions: ["createPackage"],
-    }]);
-    expect(registry.oneTimePasswordsSeen).toEqual([]);
-    registry.securityKeyRequired = true;
-  }, TIMEOUT);
-
-  test("a package whose publisher for the caller has published is ready with no write, with the same instanceId every time", async () => {
-    const packageName = "ensure-ready";
-    publishedThrough(packageName, "trust-ready");
-    const trustRequests = registry.trustRequests.length;
-    expect(await ensure(packageName, "repo-1")).toEqual(ready(packageName));
-    const instanceId = await run("resource:instanceId", { packageName });
-    expect(instanceId).toBeString();
-    expect(await ensure(packageName, "repo-1")).toEqual(ready(packageName));
-    expect(await run("resource:instanceId", { packageName })).toBe(instanceId);
-    expect(registry.trustRequests).toHaveLength(trustRequests);
-  }, TIMEOUT);
-
-  test("the package is bound to the code repository that provisioned it; another is refused before npm is asked", async () => {
-    expect(await ensure("ensure-ready", "repo-2")).toEqual({ status: "refused", reason: "ensure-ready is provisioned for another code repository" });
-  }, TIMEOUT);
-
-  test("the packages of the code repositories asked for are listed, each once, and no other repository's", async () => {
-    for (const { packageName, codeRepositoryId } of [
-      { packageName: "list-first", codeRepositoryId: "list-repo-1" },
-      { packageName: "list-second", codeRepositoryId: "list-repo-1" },
-      { packageName: "list-third", codeRepositoryId: "list-repo-2" },
-      { packageName: "list-elsewhere", codeRepositoryId: "list-repo-3" },
-    ]) {
-      publishedThrough(packageName, `trust-${packageName}`);
-      expect(await ensure(packageName, codeRepositoryId)).toEqual(ready(packageName));
-    }
-    const listed = await run("resource:packagesOfCodeRepositories", { codeRepositoryIds: ["list-repo-1", "list-repo-2", "list-repo-1", "list-repo-unknown"] });
-    const packages = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ packageName: Schema.String, codeRepositoryId: Schema.String, lastProvisionedAt: Schema.Number })))(listed);
-    expect([...packages].sort((left, right) => left.packageName.localeCompare(right.packageName))).toEqual([
-      { packageName: "list-first", codeRepositoryId: "list-repo-1", lastProvisionedAt: expect.any(Number) },
-      { packageName: "list-second", codeRepositoryId: "list-repo-1", lastProvisionedAt: expect.any(Number) },
-      { packageName: "list-third", codeRepositoryId: "list-repo-2", lastProvisionedAt: expect.any(Number) },
-    ]);
-    expect(await run("resource:packagesOfCodeRepositories", { codeRepositoryIds: [] })).toEqual([]);
-  }, TIMEOUT);
-
-  test("a package another npm account maintains is refused", async () => {
-    expect(await ensure(SOMEONE_ELSES, "repo-1")).toEqual({
-      status: "refused", reason: `${SOMEONE_ELSES} exists on npm and the organization's npm account does not maintain it`,
-    });
-  }, TIMEOUT);
-
-  test("an unvalidated publisher Jive has no record of registering may have expired, so it is replaced: npm's page for the removal", async () => {
-    maintainedWithPublisher("ensure-stale", "trust-stale");
-    expect(await ensure("ensure-stale", "repo-1")).toMatchObject({
-      status: "passkeyApproval", rpId: "www.npmjs.com", reason: expect.stringContaining("remove trusted publisher trust-stale from ensure-stale"),
-    });
-    registry.securityKeyRequired = false;
-    try {
-      expect(await ensure("ensure-stale", "repo-1")).toEqual(ready("ensure-stale"));
-      expect(registry.deletes).toContain("trust-stale");
-      expect(trustOf("ensure-stale").map(({ id }) => id)).toEqual([expect.not.stringContaining("trust-stale")]);
-    } finally {
+  test(
+    "a new package becomes ready when npm does not ask for the security key, and no npm-otp is sent",
+    async () => {
+      const packageName = "@jive-sh/ensure-answered";
+      registry.securityKeyRequired = false;
+      expect(await ensure(packageName, "repo-answered")).toEqual(ready(packageName));
+      const document = bodyOf(Published, Option.getOrThrow(Option.fromUndefinedOr(registry.publishes.get(packageName))));
+      expect(document["dist-tags"]).toEqual({ latest: "0.0.0" });
+      expect(document.access).toBe("public");
+      const attachment = Option.getOrThrow(Record.get(document._attachments, `${packageName}-0.0.0.tgz`));
+      const tarball = Buffer.from(attachment.data, "base64");
+      expect(attachment.length).toBe(tarball.length);
+      const { dist } = Option.getOrThrow(Record.get(document.versions, "0.0.0"));
+      expect(dist.integrity).toBe(`sha512-${createHash("sha512").update(tarball).digest("base64")}`);
+      expect(dist.shasum).toBe(createHash("sha1").update(tarball).digest("hex"));
+      const untar = Bun.spawnSync(["tar", "-xzOf", "-", "package/package.json"], { stdin: tarball, stderr: "pipe" });
+      expect(untar.exitCode, untar.stderr.toString()).toBe(0);
+      expect(JSON.parse(untar.stdout.toString())).toMatchObject({ name: packageName, version: "0.0.0" });
+      expect(registry.trustRequests).toContainEqual([
+        {
+          type: "github",
+          claims: { repository: "jive-sh/example", workflow_ref: { file: "pipeline.yml" }, environment: "latest" },
+          permissions: ["createPackage"],
+        },
+      ]);
+      expect(registry.oneTimePasswordsSeen).toEqual([]);
       registry.securityKeyRequired = true;
-    }
-  }, TIMEOUT);
+    },
+    TIMEOUT,
+  );
 
-  test("while another caller holds the package's claim, the answer is inProgress", async () => {
-    const claim = { packageName: "ensure-ready", holder: "another-job" };
-    expect(await run("resource:claim", { ...claim, expiresInMs: TIMEOUT })).toBe(true);
-    expect(await ensure("ensure-ready", "repo-1")).toEqual({ status: "inProgress", retryAfterSeconds: 10 });
-    await run("resource:release", claim);
-    expect(await ensure("ensure-ready", "repo-1")).toEqual(ready("ensure-ready"));
-  }, TIMEOUT);
+  test(
+    "a package whose publisher for the caller has published is ready with no write, with the same instanceId every time",
+    async () => {
+      const packageName = "ensure-ready";
+      publishedThrough(packageName, "trust-ready");
+      const trustRequests = registry.trustRequests.length;
+      expect(await ensure(packageName, "repo-1")).toEqual(ready(packageName));
+      const instanceId = await run("resource:instanceId", { packageName });
+      expect(instanceId).toBeString();
+      expect(await ensure(packageName, "repo-1")).toEqual(ready(packageName));
+      expect(await run("resource:instanceId", { packageName })).toBe(instanceId);
+      expect(registry.trustRequests).toHaveLength(trustRequests);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "the package is bound to the code repository that provisioned it; another is refused before npm is asked",
+    async () => {
+      expect(await ensure("ensure-ready", "repo-2")).toEqual({ status: "refused", reason: "ensure-ready is provisioned for another code repository" });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "the packages of the code repositories asked for are listed, each once, and no other repository's",
+    async () => {
+      for (const { packageName, codeRepositoryId } of [
+        { packageName: "list-first", codeRepositoryId: "list-repo-1" },
+        { packageName: "list-second", codeRepositoryId: "list-repo-1" },
+        { packageName: "list-third", codeRepositoryId: "list-repo-2" },
+        { packageName: "list-elsewhere", codeRepositoryId: "list-repo-3" },
+      ]) {
+        publishedThrough(packageName, `trust-${packageName}`);
+        expect(await ensure(packageName, codeRepositoryId)).toEqual(ready(packageName));
+      }
+      const listed = await run("resource:packagesOfCodeRepositories", {
+        codeRepositoryIds: ["list-repo-1", "list-repo-2", "list-repo-1", "list-repo-unknown"],
+      });
+      const packages = Schema.decodeUnknownSync(
+        Schema.Array(Schema.Struct({ packageName: Schema.String, codeRepositoryId: Schema.String, lastProvisionedAt: Schema.Number })),
+      )(listed);
+      expect([...packages].sort((left, right) => left.packageName.localeCompare(right.packageName))).toEqual([
+        { packageName: "list-first", codeRepositoryId: "list-repo-1", lastProvisionedAt: expect.any(Number) },
+        { packageName: "list-second", codeRepositoryId: "list-repo-1", lastProvisionedAt: expect.any(Number) },
+        { packageName: "list-third", codeRepositoryId: "list-repo-2", lastProvisionedAt: expect.any(Number) },
+      ]);
+      expect(await run("resource:packagesOfCodeRepositories", { codeRepositoryIds: [] })).toEqual([]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a package another npm account maintains is refused",
+    async () => {
+      expect(await ensure(SOMEONE_ELSES, "repo-1")).toEqual({
+        status: "refused",
+        reason: `${SOMEONE_ELSES} exists on npm and the organization's npm account does not maintain it`,
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "an unvalidated publisher Jive has no record of registering may have expired, so it is replaced: npm's page for the removal",
+    async () => {
+      maintainedWithPublisher("ensure-stale", "trust-stale");
+      expect(await ensure("ensure-stale", "repo-1")).toMatchObject({
+        status: "passkeyApproval",
+        rpId: "www.npmjs.com",
+        reason: expect.stringContaining("remove trusted publisher trust-stale from ensure-stale"),
+      });
+      registry.securityKeyRequired = false;
+      try {
+        expect(await ensure("ensure-stale", "repo-1")).toEqual(ready("ensure-stale"));
+        expect(registry.deletes).toContain("trust-stale");
+        expect(trustOf("ensure-stale").map(({ id }) => id)).toEqual([expect.not.stringContaining("trust-stale")]);
+      } finally {
+        registry.securityKeyRequired = true;
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "while another caller holds the package's claim, the answer is inProgress",
+    async () => {
+      const claim = { packageName: "ensure-ready", holder: "another-job" };
+      expect(await run("resource:claim", { ...claim, expiresInMs: TIMEOUT })).toBe(true);
+      expect(await ensure("ensure-ready", "repo-1")).toEqual({ status: "inProgress", retryAfterSeconds: 10 });
+      await run("resource:release", claim);
+      expect(await ensure("ensure-ready", "repo-1")).toEqual(ready("ensure-ready"));
+    },
+    TIMEOUT,
+  );
 });
 
 test("nothing the calls printed contains the token, and no npm-otp was sent", () => {
