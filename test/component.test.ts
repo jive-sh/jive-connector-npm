@@ -423,9 +423,11 @@ describe("packages.create", () => {
     expect(await t.run(async (ctx) => await ctx.db.query("provisioningClaims").collect())).toEqual([]);
   });
 
-  test("refuses a holder that is no code repository, whatever it was granted, before npm is asked", async () => {
+  test.each([
+    { name: "organization:acme", holder: "organization:acme" },
+    { name: "organization:deploy-setup:<uuid>", holder: "organization:deploy-setup:550e8400-e29b-41d4-a716-446655440000" },
+  ])("refuses $name, whatever it was granted, before npm is asked", async ({ holder }) => {
     const id = await connectForBoth();
-    const holder = "organization:acme";
     await allow(id, holder, [everyPackage("publish"), everyPackage("administer")]);
     npm.requests = [];
     expect(
@@ -1014,14 +1016,386 @@ describe("resource types", () => {
   });
 });
 
-test("connection.schema exposes the package-registry provider and organization and package resource types", async () => {
-  const Provider = Schema.Struct({ provider: Schema.String, resourceTypes: Schema.Array(Schema.Struct({ name: Schema.String, module: Schema.String })) });
+describe("packages.setup", () => {
+  const DEPLOY_SETUP_HOLDER = "organization:deploy-setup:550e8400-e29b-41d4-a716-446655440000";
+  const DEPLOY_SETUP_UPPER = "organization:deploy-setup:550E8400-E29B-41D4-A716-446655440000";
+  const NUMERIC_SITE: Repository = { id: "101", owner: "acme", name: "site" };
+  const NUMERIC_DOCS: Repository = { id: "102", owner: "acme", name: "docs" };
+  const SITE_REF: Args = {
+    provider: "git-host",
+    resourceType: "repository",
+    id: "acme/site",
+    system: "github",
+    parts: { organization: "acme", name: "site" },
+    immutableId: NUMERIC_SITE.id,
+  };
+
+  interface SetupCall {
+    readonly holder: string;
+    readonly organization: string;
+    readonly id: string;
+    readonly repository: Args;
+    readonly extra: Args;
+  }
+
+  const setupPackage = (connection: string, change: (usual: SetupCall) => SetupCall = (usual) => usual) => {
+    const input = change({ holder: DEPLOY_SETUP_HOLDER, organization: ORGANIZATION, id: "@acme/site", repository: SITE_REF, extra: {} });
+    return run("packages:setup", {
+      connection,
+      caller: { holder: input.holder, organization: input.organization },
+      id: input.id,
+      repository: input.repository,
+      ...input.extra,
+    });
+  };
+
+  test("requires an administer grant on the package and refuses callers holding only publish", async () => {
+    const id = await connect();
+    await allow(id, DEPLOY_SETUP_HOLDER, [everyPackage("publish")]);
+    await allow(id, `repository:${NUMERIC_SITE.id}`, [everyPackage("publish")]);
+    npm.requests = [];
+    expect(await setupPackage(id, (usual) => ({ ...usual, holder: DEPLOY_SETUP_HOLDER }))).toEqual({
+      status: "refused",
+      reason: expect.stringContaining(`has no grant of "administer" on the package "@acme/site"`),
+    });
+    expect(await setupPackage(id, (usual) => ({ ...usual, holder: `repository:${NUMERIC_SITE.id}` }))).toEqual({
+      status: "refused",
+      reason: expect.stringContaining(`has no grant of "administer" on the package "@acme/site"`),
+    });
+    expect(npm.requests).toEqual([]);
+    expect(await rows()).toEqual([]);
+
+    await allow(id, DEPLOY_SETUP_HOLDER, [{ resourceType: "package", instance: "@acme/site", permission: "administer" }]);
+    expect(await setupPackage(id, (usual) => ({ ...usual, holder: DEPLOY_SETUP_HOLDER }))).toMatchObject({
+      status: "ready",
+      resource: { id: "@acme/site", access: "public", publishers: [{ status: "unvalidated" }] },
+    });
+  });
+
+  test("refuses an immutable-id grant pin on the package before npm is asked", async () => {
+    const id = await connect();
+    await allow(id, DEPLOY_SETUP_HOLDER, [{ resourceType: "package", instance: "@acme/site", permission: "administer", immutableId: "former-package" }]);
+    npm.requests = [];
+    expect(await setupPackage(id)).toEqual({
+      status: "refused",
+      reason: "npm exposes no immutable resource id to compare with this grant",
+    });
+    expect(npm.requests).toEqual([]);
+    expect(await rows()).toEqual([]);
+  });
+
+  test.each([
+    { name: "a different repository holder", holder: `repository:${NUMERIC_DOCS.id}` },
+    { name: "deploy-setup with no UUID", holder: "organization:deploy-setup:" },
+    { name: "deploy-setup with a non-UUID suffix", holder: "organization:deploy-setup:not-a-uuid" },
+    { name: "deploy-setup with trailing text", holder: `${DEPLOY_SETUP_HOLDER}-extra` },
+    { name: "another organization holder", holder: "organization:other" },
+    { name: "a workflow holder", holder: "workflow:run-1" },
+    { name: "a user holder", holder: "user:alice" },
+    { name: "an account holder", holder: "account:owner" },
+  ])("refuses $name even when granted administer, before npm is asked", async ({ holder }) => {
+    const id = await connect();
+    await allow(id, holder, [everyPackage("administer")]);
+    npm.requests = [];
+    expect(await setupPackage(id, (usual) => ({ ...usual, holder }))).toMatchObject({
+      status: "refused",
+      reason: "only the organization's deploy setup or the linked code repository may set up a package",
+    });
+    expect(npm.requests).toEqual([]);
+    expect(await rows()).toEqual([]);
+  });
+
+  test.each([
+    { name: "organization:deploy-setup with lowercase UUID", holder: DEPLOY_SETUP_HOLDER },
+    { name: "organization:deploy-setup with uppercase UUID", holder: DEPLOY_SETUP_UPPER },
+    { name: "the linked repository:<immutableId>", holder: `repository:${NUMERIC_SITE.id}` },
+  ])("allows $name when granted administer", async ({ holder }) => {
+    const id = await connect();
+    await allow(id, holder, [everyPackage("administer")]);
+    expect(await setupPackage(id, (usual) => ({ ...usual, holder }))).toMatchObject({
+      status: "ready",
+      resource: {
+        id: "@acme/site",
+        name: "@acme/site",
+        access: "public",
+        publishers: [{ repository: { owner: "acme", name: "site" }, workflowFile: "pipeline.yml", environment: "latest", status: "unvalidated" }],
+      },
+    });
+    expect(await rows()).toMatchObject([{ packageName: "@acme/site", codeRepositoryId: NUMERIC_SITE.id }]);
+  });
+
+  test.each<{ readonly name: string; readonly repository: Args }>([
+    { name: "a non-GitHub system (gitlab)", repository: { ...SITE_REF, system: "gitlab" } },
+    { name: "an empty system", repository: { ...SITE_REF, system: "" } },
+    { name: "a capitalized GitHub system", repository: { ...SITE_REF, system: "GitHub" } },
+    { name: "an empty repository id", repository: { provider: "git-host", resourceType: "repository", id: "", immutableId: "101" } },
+    { name: "a repository id without a slash", repository: { provider: "git-host", resourceType: "repository", id: "acme", immutableId: "101" } },
+    {
+      name: "a repository id with three segments",
+      repository: { provider: "git-host", resourceType: "repository", id: "acme/site/extra", immutableId: "101" },
+    },
+    { name: "a repository id with a parent segment", repository: { provider: "git-host", resourceType: "repository", id: "acme/..", immutableId: "101" } },
+    { name: "a repository id with query syntax", repository: { provider: "git-host", resourceType: "repository", id: "acme/site?x", immutableId: "101" } },
+    { name: "parts with mismatched organization", repository: { ...SITE_REF, parts: { organization: "other", name: "site" } } },
+    { name: "parts with mismatched name", repository: { ...SITE_REF, parts: { organization: "acme", name: "other" } } },
+    { name: "parts using owner instead of organization", repository: { ...SITE_REF, parts: { owner: "acme", name: "site" } } },
+    { name: "parts missing name", repository: { ...SITE_REF, parts: { organization: "acme" } } },
+    { name: "parts with an unexpected extra key", repository: { ...SITE_REF, parts: { organization: "acme", name: "site", extra: "x" } } },
+    { name: "a missing immutableId", repository: { provider: "git-host", resourceType: "repository", id: "acme/site", system: "github" } },
+    { name: "an empty immutableId", repository: { ...SITE_REF, immutableId: "" } },
+    { name: "a non-numeric immutableId", repository: { ...SITE_REF, immutableId: "site" } },
+    { name: "a negative immutableId", repository: { ...SITE_REF, immutableId: "-101" } },
+    { name: "an overlong immutableId", repository: { ...SITE_REF, immutableId: "1".repeat(21) } },
+  ])("refuses $name before npm is asked", async ({ repository }) => {
+    const id = await connect();
+    await allow(id, DEPLOY_SETUP_HOLDER, [everyPackage("administer")]);
+    npm.requests = [];
+    expect(await setupPackage(id, (usual) => ({ ...usual, repository }))).toMatchObject({ status: "refused" });
+    expect(npm.requests).toEqual([]);
+    expect(await rows()).toEqual([]);
+  });
+
+  test("rejects non-git-host or non-repository resource references at the validator boundary", async () => {
+    const id = await connect();
+    await allow(id, DEPLOY_SETUP_HOLDER, [everyPackage("administer")]);
+    npm.requests = [];
+    await expect(setupPackage(id, (usual) => ({ ...usual, repository: { ...SITE_REF, provider: "package-registry" } }))).rejects.toThrow();
+    await expect(setupPackage(id, (usual) => ({ ...usual, repository: { ...SITE_REF, resourceType: "organization" } }))).rejects.toThrow();
+    expect(npm.requests).toEqual([]);
+  });
+
+  test("accepts omitted system and parts, case-insensitive matching parts, and custom access, workflowFile and environment", async () => {
+    const id = await connect();
+    await allow(id, DEPLOY_SETUP_HOLDER, [everyPackage("administer")]);
+    expect(
+      await setupPackage(id, (usual) => ({
+        ...usual,
+        id: "@acme/minimal",
+        repository: { provider: "git-host", resourceType: "repository", id: "acme/site", immutableId: NUMERIC_SITE.id },
+      })),
+    ).toMatchObject({ status: "ready", resource: { id: "@acme/minimal", access: "public" } });
+
+    expect(
+      await setupPackage(id, (usual) => ({
+        ...usual,
+        id: "@acme/custom",
+        repository: {
+          provider: "git-host",
+          resourceType: "repository",
+          id: "acme/site",
+          parts: { organization: "Acme", name: "Site" },
+          immutableId: NUMERIC_SITE.id,
+        },
+        extra: { access: "restricted", workflowFile: "release.yml", environment: "production" },
+      })),
+    ).toMatchObject({
+      status: "ready",
+      resource: {
+        id: "@acme/custom",
+        access: "restricted",
+        publishers: [{ repository: { owner: "acme", name: "site" }, workflowFile: "release.yml", environment: "production", status: "unvalidated" }],
+      },
+    });
+  });
+
+  test.each([
+    { name: "an empty environment", extra: { environment: "" } },
+    { name: "a whitespace environment", extra: { environment: " " } },
+    { name: "an empty workflowFile", extra: { workflowFile: "" } },
+    { name: "a workflowFile containing a slash", extra: { workflowFile: "../pipeline.yml" } },
+  ])("refuses $name before npm is asked", async ({ extra }) => {
+    const id = await connect();
+    await allow(id, DEPLOY_SETUP_HOLDER, [everyPackage("administer")]);
+    npm.requests = [];
+    expect(await setupPackage(id, (usual) => ({ ...usual, extra }))).toMatchObject({ status: "refused" });
+    expect(npm.requests).toEqual([]);
+    expect(await rows()).toEqual([]);
+  });
+
+  test("refuses to hijack a package already bound to a different codeRepositoryId, before npm is asked", async () => {
+    const id = await connect();
+    await allow(id, DEPLOY_SETUP_HOLDER, [everyPackage("administer")]);
+    expect(await setupPackage(id)).toMatchObject({ status: "ready" });
+    npm.requests = [];
+    expect(
+      await setupPackage(id, (usual) => ({
+        ...usual,
+        repository: {
+          provider: "git-host",
+          resourceType: "repository",
+          id: "acme/docs",
+          system: "github",
+          parts: { organization: "acme", name: "docs" },
+          immutableId: NUMERIC_DOCS.id,
+        },
+      })),
+    ).toEqual({ status: "refused", reason: "@acme/site is provisioned for another code repository" });
+    expect(npm.requests).toEqual([]);
+    expect(await rows()).toMatchObject([{ packageName: "@acme/site", codeRepositoryId: NUMERIC_SITE.id }]);
+  });
+
+  test("refuses to hijack a package reserved in packageReservations for a different codeRepositoryId, before npm is asked", async () => {
+    const id = await connect();
+    await allow(id, DEPLOY_SETUP_HOLDER, [everyPackage("administer")]);
+    await t.run(async (ctx) => {
+      await ctx.db.insert("packageReservations", { packageName: "@acme/site", codeRepositoryId: NUMERIC_SITE.id, publisherAttempts: [] });
+    });
+    npm.requests = [];
+    expect(
+      await setupPackage(id, (usual) => ({
+        ...usual,
+        repository: {
+          provider: "git-host",
+          resourceType: "repository",
+          id: "acme/docs",
+          immutableId: NUMERIC_DOCS.id,
+        },
+      })),
+    ).toEqual({ status: "refused", reason: "@acme/site is provisioned for another code repository" });
+    expect(npm.requests).toEqual([]);
+    expect(await rows()).toEqual([]);
+    expect(await t.run(async (ctx) => await ctx.db.query("packageReservations").collect())).toMatchObject([
+      { packageName: "@acme/site", codeRepositoryId: NUMERIC_SITE.id },
+    ]);
+  });
+
+  test("is idempotent on repeat deploys and updates trusted publishing when the repository is renamed with the same immutableId", async () => {
+    const id = await connect();
+    await allow(id, DEPLOY_SETUP_HOLDER, [everyPackage("administer")]);
+    await allow(id, `repository:${NUMERIC_SITE.id}`, [everyPackage("publish"), everyPackage("administer")]);
+    expect(await setupPackage(id)).toMatchObject({ status: "ready" });
+
+    // Repeat deploy for the same repository changes nothing at npm.
+    npm.requests = [];
+    expect(await setupPackage(id)).toMatchObject({ status: "ready" });
+    expect(npm.requests.filter((request) => !request.startsWith("GET"))).toEqual([]);
+
+    // Repository renamed under the same lasting numeric immutableId registers the new owner/name publisher.
+    const renamed: Repository = { id: NUMERIC_SITE.id, owner: "acme", name: "site-renamed" };
+    npm.requests = [];
+    expect(
+      await setupPackage(id, (usual) => ({
+        ...usual,
+        repository: {
+          provider: "git-host",
+          resourceType: "repository",
+          id: "acme/site-renamed",
+          system: "github",
+          parts: { organization: "acme", name: "site-renamed" },
+          immutableId: NUMERIC_SITE.id,
+        },
+      })),
+    ).toMatchObject({
+      status: "ready",
+      resource: {
+        id: "@acme/site",
+        publishers: [{ repository: { owner: "acme", name: "site-renamed" }, workflowFile: "pipeline.yml", environment: "latest", status: "unvalidated" }],
+      },
+    });
+    expect(await rows()).toMatchObject([{ packageName: "@acme/site", codeRepositoryId: NUMERIC_SITE.id }]);
+    expect(await issue(id, renamed, "@acme/site")).toMatchObject({ status: "issued", variables: { NPM_TOKEN: "publishes-only:@acme/site" } });
+  });
+
+  test("a package provisioned via deploy-setup works for repository:<immutableId> across issue, get, update and remove, while refusing other repositories", async () => {
+    const id = await connect();
+    await allow(id, DEPLOY_SETUP_HOLDER, [everyPackage("administer")]);
+    await allow(id, `repository:${NUMERIC_SITE.id}`, [everyPackage("publish"), everyPackage("administer")]);
+    await allow(id, `repository:${NUMERIC_DOCS.id}`, [everyPackage("publish"), everyPackage("administer")]);
+
+    expect(await setupPackage(id)).toMatchObject({ status: "ready" });
+    expect(await read("resource:packagesOfCodeRepositories", { codeRepositoryIds: [NUMERIC_SITE.id] })).toMatchObject([
+      { packageName: "@acme/site", codeRepositoryId: NUMERIC_SITE.id },
+    ]);
+
+    // Bound repository succeeds on issue, get, update, remove.
+    expect(await issue(id, NUMERIC_SITE, "@acme/site")).toMatchObject({ status: "issued", variables: { NPM_TOKEN: "publishes-only:@acme/site" } });
+    expect(await run("packages:get", { connection: id, caller: callerOf(NUMERIC_SITE), id: "@acme/site" })).toMatchObject({
+      status: "found",
+      resource: { id: "@acme/site" },
+    });
+
+    // Another repository is refused across every operation, before npm is asked.
+    npm.requests = [];
+    expect(await issue(id, NUMERIC_DOCS, "@acme/site")).toMatchObject({ status: "refused", reason: expect.stringContaining("another code repository") });
+    expect(await run("packages:get", { connection: id, caller: callerOf(NUMERIC_DOCS), id: "@acme/site" })).toEqual({ status: "missing" });
+    expect(
+      await run("packages:update", { connection: id, caller: callerOf(NUMERIC_DOCS), id: "@acme/site", changes: { publishers: publishersOf(NUMERIC_DOCS) } }),
+    ).toMatchObject({ status: "refused", reason: expect.stringContaining("another code repository") });
+    expect(await run("packages:remove", { connection: id, caller: callerOf(NUMERIC_DOCS), id: "@acme/site" })).toMatchObject({
+      status: "refused",
+      reason: expect.stringContaining("another code repository"),
+    });
+    expect(npm.requests).toEqual([]);
+
+    // Bound repository can update and remove the package.
+    expect(
+      await run("packages:update", { connection: id, caller: callerOf(NUMERIC_SITE), id: "@acme/site", changes: { publishers: publishersOf(NUMERIC_SITE) } }),
+    ).toMatchObject({ status: "ready" });
+    expect(await run("packages:remove", { connection: id, caller: callerOf(NUMERIC_SITE), id: "@acme/site" })).toEqual({ status: "removed" });
+  });
+
+  test("returns passkeyApproval when npm guards writes and inProgress when another call holds the claim", async () => {
+    const id = await connect();
+    await allow(id, DEPLOY_SETUP_HOLDER, [everyPackage("administer")]);
+    npm.guarded = true;
+    expect(await setupPackage(id)).toMatchObject({
+      status: "passkeyApproval",
+      url: SECURITY_KEY_PAGE,
+      rpId: "www.npmjs.com",
+    });
+    expect(await rows()).toEqual([]);
+
+    npm.guarded = false;
+    await t.run(async (ctx) => {
+      await ctx.db.insert("provisioningClaims", { packageName: "@acme/site", holder: "other-job", expiresAt: Date.now() + 60_000 });
+    });
+    npm.requests = [];
+    expect(await setupPackage(id)).toEqual({ status: "inProgress", retryAfterSeconds: 10 });
+    expect(npm.requests).toEqual([]);
+  });
+});
+
+test("connection.schema exposes the package-registry provider, organization and package resource types, and package.setup", async () => {
+  const Setup = Schema.Struct({
+    requires: Schema.String,
+    resourceArguments: Schema.Array(
+      Schema.Struct({
+        argument: Schema.String,
+        provider: Schema.String,
+        resourceType: Schema.String,
+        optional: Schema.Boolean,
+      }),
+    ),
+    args: Schema.Record(Schema.String, Schema.Struct({ optional: Schema.Boolean })),
+  });
+  const Provider = Schema.Struct({
+    provider: Schema.String,
+    resourceTypes: Schema.Array(
+      Schema.Struct({
+        name: Schema.String,
+        module: Schema.String,
+        setup: Schema.OptionFromOptionalKey(Setup),
+      }),
+    ),
+  });
   expect(Schema.decodeUnknownSync(Schema.Array(Provider))(await read("connection:schema", {}))).toEqual([
     {
       provider: "package-registry",
       resourceTypes: [
-        { name: "organization", module: "organizations" },
-        { name: "package", module: "packages" },
+        { name: "organization", module: "organizations", setup: Option.none() },
+        {
+          name: "package",
+          module: "packages",
+          setup: Option.some({
+            requires: "administer",
+            resourceArguments: [{ argument: "repository", provider: "git-host", resourceType: "repository", optional: false }],
+            args: {
+              access: { optional: true },
+              workflowFile: { optional: true },
+              environment: { optional: true },
+            },
+          }),
+        },
       ],
     },
   ]);

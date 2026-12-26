@@ -71,7 +71,7 @@ The connector's identity declares `passkeySites: ["www.npmjs.com"]`. The organiz
 
 `passkeyReference.note({ organization, passkeyId })` stores which credential the passkey is, for an approval a person has to give.
 
-Use `connection.allow` to assign grants to a verified holder such as `repository:<id>`. A grant names a resource type, resource instance, and permission. Creation and reads use the `package` grant with `publish` permission. Updates and removal use `administer`. npm exposes no immutable resource ID, so a grant requiring one fails closed.
+Use `connection.allow` to assign grants to a verified holder such as `repository:<id>` or `organization:deploy-setup:<uuid>`. A grant names a resource type, resource instance, and permission. Creation and reads use the `package` grant with `publish` permission. Deploy-time setup, updates, and removal use `administer`. npm exposes no immutable resource ID, so a grant requiring one fails closed.
 
 A Jive workflow declares a named `package` and the permissions it needs. Its organization binds the name to a package on its own npm connector. Publishing from CI separately requires a verified repository job and a trusted publisher for that package.
 
@@ -96,6 +96,35 @@ const answer = await ctx.runAction(components.packageRegistryNpm.packages.create
 ```
 
 The component checks that the connected account maintains an existing package, then reserves the package for the repository before any registry write. It publishes a `0.0.0` placeholder when the package is missing. If npm accepts a publisher but the worker loses its claim, the reservation stays with the repository and a retry reconciles the publisher from npm. Only a completed provisioning is listed as ready for publishing. A concurrent call returns `inProgress` while another worker holds the claim.
+
+### Deploy-time `packages.setup`
+
+When an organization wires a `package-registry.package` resource to a `git-host.repository` resource during organization deploy, it calls `packages.setup` instead of `packages.create`:
+
+```ts
+const answer = await ctx.runAction(components.packageRegistryNpm.packages.setup, {
+  connection,
+  caller: { organization, holder: `organization:deploy-setup:${runId}` },
+  id: "@example/site",
+  repository: {
+    provider: "git-host",
+    resourceType: "repository",
+    id: "example/site",
+    system: "github",
+    parts: { organization: "example", name: "site" },
+    immutableId: "101",
+  },
+});
+```
+
+`packages.setup` requires the `administer` grant on the package and fails closed on pinned (`immutableId`) grants just like every other package call. It accepts only `organization:deploy-setup:<uuid>` or `repository:<immutableId>` matching the linked repository's lasting numeric GitHub repository ID (`immutableId`). `packages.create` stays restricted to `repository:<id>` callers and continues to refuse `organization:deploy-setup:<uuid>`.
+
+`repository` must identify a GitHub `git-host` `repository` (`system`, when provided, must be `"github"`; `id` must be `<owner>/<name>`; `parts`, when provided, must carry matching `organization` and `name`; and `immutableId` must be a 1–20 digit numeric ID). Optional `access`, `workflowFile`, and `environment` default to `"public"`, `"pipeline.yml"`, and `"latest"`.
+
+`packages.setup` uses the same claim, reservation, placeholder, trusted-publisher, and passkey-approval mechanics as `packages.create`:
+- a package already bound to or reserved for a different `codeRepositoryId` is refused without contacting npm;
+- a package already bound to the same `codeRepositoryId` succeeds idempotently on repeat deploys and registers trusted publishing for a renamed `<owner>/<name>` while preserving the lasting `codeRepositoryId`;
+- a new package is bound to `codeRepositoryId = repository.immutableId` so subsequent `connection.issue`, `packages.get`, `packages.update`, and `packages.remove` calls from `repository:<immutableId>` work seamlessly while other repositories remain refused.
 
 A package whose publisher `trustSetup` already verified is ready without any call to npm. Any other package needs npm's trusted-publisher calls, and npm refuses those for a [granular access token that bypasses two-factor authentication](https://docs.npmjs.com/cli/v11/commands/npm-trust/#prerequisites), the kind of long-lived token a CI publishes with. A connection holding such a token therefore can't provision that package: npm answers 403, and `create` answers `refused`, naming that token and the owner's trusted publishing setup as the way through.
 

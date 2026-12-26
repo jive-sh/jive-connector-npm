@@ -22,7 +22,7 @@ import { credentialFor, EVERY_RESOURCE_TYPE } from "./npm/credential";
 import { GITHUB_ACTIONS_JWKS_URL, githubKeySet, verifyIdToken } from "./npm/githubIdToken";
 import { npmRegistryLayer } from "./npm/impl";
 import { NpmRegistry, RegistryRequestFailed, type SecondFactorRequired, type WriteAnswer } from "./npm/interface";
-import { isOrganizationName, isPackageName } from "./npm/names";
+import { isOrganizationName, isPackageName, repositoryNameOf } from "./npm/names";
 import { PLACEHOLDER_VERSION, placeholderDescription } from "./placeholder";
 import { sameClaims } from "./claims";
 import { planPublisher } from "./publisherPlan";
@@ -70,6 +70,28 @@ const maybeFound = <A>(call: () => Promise<A>): Effect.Effect<Option.Option<NonN
 /** The code repository a holder is, or none: `repository:<codeRepositoryId>`. */
 const repositoryOf = (holder: string): Option.Option<string> =>
   holder.startsWith("repository:") && holder.length > "repository:".length ? Option.some(holder.slice("repository:".length)) : Option.none();
+
+/** The installing organization's deploy-time setup caller (`organization:deploy-setup:<uuid>`). */
+const DEPLOY_SETUP_HOLDER = /^organization:deploy-setup:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** A GitHub repository's lasting numeric id. */
+const REPOSITORY_IMMUTABLE_ID = /^\d{1,20}$/;
+/** One segment of a GitHub repository's owner or name: ASCII identifier characters, never a path step. */
+const REPOSITORY_SEGMENT = /^[\w.-]{1,100}$/;
+/** The default GitHub Actions deploy environment when `packages.setup` omits `environment`. */
+const DEFAULT_PUBLISH_ENVIRONMENT = "latest";
+
+const isRepositorySegment = (segment: string): boolean => REPOSITORY_SEGMENT.test(segment) && segment !== "." && segment !== "..";
+
+const githubRepositoryOf = (id: string): Option.Option<{ readonly owner: string; readonly name: string }> =>
+  Option.filter(repositoryNameOf(id), ({ owner, name }) => isRepositorySegment(owner) && isRepositorySegment(name));
+
+const partsMatchRepository = (parts: Readonly<Record<string, string>>, repository: { readonly owner: string; readonly name: string }): boolean =>
+  Object.keys(parts).length === 2 &&
+  Option.exists(Record.get(parts, "organization"), (organization) => organization.toLowerCase() === repository.owner.toLowerCase()) &&
+  Option.exists(Record.get(parts, "name"), (name) => name.toLowerCase() === repository.name.toLowerCase());
+
+const isAllowedSetupHolder = (holder: string, codeRepositoryId: string): boolean =>
+  DEPLOY_SETUP_HOLDER.test(holder) || holder === `repository:${codeRepositoryId}`;
 
 const refused = (reason: string) => ({ status: "refused" as const, reason });
 const inProgress = { status: "inProgress" as const, retryAfterSeconds: RETRY_AFTER_SECONDS };
@@ -381,22 +403,19 @@ const ensurePublishers = (input: {
     return { status: "provisioned", registeredPublishers: registered, publishers: known } as const;
   });
 
-/** Provisions with the package's claim held, and records what it did: the standard call, as `packages.create`. */
-const provisionOwned = (
+/** Provisions a package for `codeRepositoryId` with the package's claim held, and records what it did. */
+const provisionForRepository = (
   call: ResourceCall,
   input: {
+    readonly codeRepositoryId: string;
     readonly packageName: string;
     readonly access: Access;
     readonly publishers: ReadonlyArray<Publisher>;
   },
 ) =>
   Effect.gen(function* () {
-    const { ctx, caller, token } = call;
-    if (Option.isSome(call.maybeImmutableIds)) return pinnedName();
-    const maybeRepository = repositoryOf(caller.holder);
-    if (Option.isNone(maybeRepository)) return refused("only a code repository's deploy job or its owner provisions a package");
-    const codeRepositoryId = maybeRepository.value;
-    const { packageName } = input;
+    const { ctx, token } = call;
+    const { codeRepositoryId, packageName } = input;
     if (!isPackageName(packageName)) return notAName(packageName);
     if (input.publishers.length === 0) return refused("a package needs a publisher: the repository, workflow and environment that publishes it");
     // npm reads a publisher with no environment as one that admits every job.
@@ -515,6 +534,22 @@ const provisionOwned = (
         ),
       ),
     );
+  });
+
+/** Provisions with the package's claim held, and records what it did: the standard call, as `packages.create`. */
+const provisionOwned = (
+  call: ResourceCall,
+  input: {
+    readonly packageName: string;
+    readonly access: Access;
+    readonly publishers: ReadonlyArray<Publisher>;
+  },
+) =>
+  Effect.gen(function* () {
+    if (Option.isSome(call.maybeImmutableIds)) return pinnedName();
+    const maybeRepository = repositoryOf(call.caller.holder);
+    if (Option.isNone(maybeRepository)) return refused("only a code repository's deploy job or its owner provisions a package");
+    return yield* provisionForRepository(call, { ...input, codeRepositoryId: maybeRepository.value });
   });
 
 /** Whether the holder is a code repository and the package is bound to, or reserved for, another. An account's holder is no repository. */
@@ -654,6 +689,49 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
     },
     package: {
       create: (input) => provisionOwned(input, { packageName: input.spec.name, access: input.spec.access, publishers: input.spec.publishers }),
+      setup: (input) =>
+        Effect.gen(function* () {
+          if (Option.isSome(input.maybeImmutableIds)) return pinnedName();
+          const { repository } = input;
+          if (repository.provider !== "git-host" || repository.resourceType !== "repository") {
+            return refused('packages.setup requires a "git-host" "repository" resource reference');
+          }
+          const maybeSystem = Option.fromUndefinedOr(repository.system);
+          if (Option.isSome(maybeSystem) && maybeSystem.value !== "github") {
+            return refused("npm trusted publishing supports only GitHub repositories");
+          }
+          const maybeRepoName = githubRepositoryOf(repository.id);
+          if (Option.isNone(maybeRepoName)) {
+            return refused(`${JSON.stringify(repository.id)} isn't a GitHub repository name`);
+          }
+          const maybeParts = Option.fromUndefinedOr(repository.parts);
+          if (Option.isSome(maybeParts) && !partsMatchRepository(maybeParts.value, maybeRepoName.value)) {
+            return refused("the repository reference parts don't match its id");
+          }
+          const maybeImmutableId = Option.fromUndefinedOr(repository.immutableId);
+          if (Option.isNone(maybeImmutableId) || !REPOSITORY_IMMUTABLE_ID.test(maybeImmutableId.value)) {
+            return refused("packages.setup requires the repository's lasting numeric immutableId");
+          }
+          const codeRepositoryId = maybeImmutableId.value;
+          if (!isAllowedSetupHolder(input.caller.holder, codeRepositoryId)) {
+            return refused("only the organization's deploy setup or the linked code repository may set up a package");
+          }
+          const access = Option.getOrElse(Option.fromUndefinedOr(input.access), () => "public" as const);
+          const workflowFile = Option.getOrElse(Option.fromUndefinedOr(input.workflowFile), () => PIPELINE_WORKFLOW_FILE);
+          if (workflowFile.trim() === "" || workflowFile !== workflowFile.trim() || workflowFile.includes("/") || workflowFile.includes("\\")) {
+            return refused("a publisher needs a workflow file name");
+          }
+          const environment = Option.getOrElse(Option.fromUndefinedOr(input.environment), () => DEFAULT_PUBLISH_ENVIRONMENT);
+          if (environment.trim() === "" || environment !== environment.trim()) {
+            return refused("a publisher needs the GitHub Actions environment the job publishes from");
+          }
+          return yield* provisionForRepository(input, {
+            codeRepositoryId,
+            packageName: input.id,
+            access,
+            publishers: [{ repository: maybeRepoName.value, workflowFile, environment }],
+          });
+        }),
       get: ({ id, token, caller, ctx, maybeImmutableIds }) =>
         Effect.gen(function* () {
           if (Option.isSome(maybeImmutableIds)) return { status: "missing" as const };

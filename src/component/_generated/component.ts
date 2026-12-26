@@ -258,6 +258,18 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               update: string;
             };
             resource: any;
+            setup?: {
+              args: Record<string, { fieldType: any; optional: boolean }>;
+              authorizeAt?: "createdIn";
+              requires: string;
+              resourceArguments: Array<{
+                argument: string;
+                optional: boolean;
+                provider: string;
+                resourceType: string;
+              }>;
+              returns: any;
+            };
             spec: any;
           }>;
         }>,
@@ -532,6 +544,52 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { status: "removed" }
         | { status: "missing" }
         | { reason: string; status: "personNeeded"; url: string }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      setup: FunctionReference<
+        "action",
+        "internal",
+        {
+          access?: "public" | "restricted";
+          caller: { holder: string; organization: string };
+          connection: string;
+          environment?: string;
+          id: string;
+          repository: {
+            id: string;
+            immutableId?: string;
+            parts?: Record<string, string>;
+            provider: "git-host";
+            resourceType: "repository";
+            system?: string;
+          };
+          workflowFile?: string;
+        },
+        | {
+            resource: {
+              access: "public" | "restricted";
+              id: string;
+              name: string;
+              publishers: Array<{
+                environment: string;
+                repository: { name: string; owner: string };
+                status: "validated" | "unvalidated";
+                workflowFile: string;
+              }>;
+            };
+            status: "ready";
+          }
+        | { retryAfterSeconds: number; status: "inProgress" }
+        | { reason: string; status: "personNeeded"; url: string }
+        | {
+            passkeyId?: string;
+            reason: string;
+            rpId: string;
+            status: "passkeyApproval";
+            url: string;
+          }
+        | { reason: string; status: "refused" }
         | { reason: string; status: "refused" },
         Name
       >;

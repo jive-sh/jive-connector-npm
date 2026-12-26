@@ -324,6 +324,42 @@ describe("packages.create, against a fake registry", () => {
     },
     TIMEOUT,
   );
+
+  test(
+    "packages.setup provisions a package in Convex's runtime for organization:deploy-setup:<uuid> and binds it to repository.immutableId",
+    async () => {
+      const packageName = "@jive-sh/setup-runtime";
+      const holder = "organization:deploy-setup:550e8400-e29b-41d4-a716-446655440000";
+      await run("connection:allow", {
+        organization: ORGANIZATION,
+        connection,
+        holder,
+        grants: [{ resourceType: "package", instance: packageName, permission: "administer" }],
+      });
+      registry.securityKeyRequired = false;
+      try {
+        expect(
+          await run("packages:setup", {
+            connection,
+            caller: { organization: ORGANIZATION, holder },
+            id: packageName,
+            repository: {
+              provider: "git-host",
+              resourceType: "repository",
+              id: "jive-sh/example",
+              system: "github",
+              parts: { organization: "jive-sh", name: "example" },
+              immutableId: "9001",
+            },
+          }),
+        ).toEqual(ready(packageName));
+        expect(await run("resource:packagesOfCodeRepositories", { codeRepositoryIds: ["9001"] })).toMatchObject([{ packageName, codeRepositoryId: "9001" }]);
+      } finally {
+        registry.securityKeyRequired = true;
+      }
+    },
+    TIMEOUT,
+  );
 });
 
 test("nothing the calls printed contains the token, and no npm-otp was sent", () => {
