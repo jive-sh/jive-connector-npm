@@ -126,6 +126,37 @@ const RegistryError = Schema.fromJsonString(
   Schema.Struct({ error: Schema.OptionFromOptionalKey(Schema.String), message: Schema.OptionFromOptionalKey(Schema.String) }),
 );
 
+/** npm's error text in a JSON answer, `error` before `message`; none when the answer names neither. */
+function registryErrorTextOf(answer: RegistryAnswer): Option.Option<string> {
+  return pipe(
+    Schema.decodeUnknownOption(RegistryError)(answer.text),
+    Option.flatMap(({ error, message }) => Option.orElse(error, () => message)),
+  );
+}
+
+const AnyJson = Schema.fromJsonString(Schema.Unknown);
+/** The most of npm's own words a failure repeats: enough for its sentence, never a whole page. */
+const MOST_QUOTED_CHARACTERS = 300;
+
+/**
+ * npm's own words for an answer it refused with, read from the body alone, never a header: the `error` or `message` of a
+ * JSON answer, or the whole body when it isn't JSON. Runs of whitespace, control and invisible formatting characters
+ * become one space, and words past MOST_QUOTED_CHARACTERS are cut. None when the body holds no words, or is JSON that
+ * names neither field.
+ */
+function npmWordsOf(answer: RegistryAnswer): Option.Option<string> {
+  const isJson = Option.isSome(Schema.decodeUnknownOption(AnyJson)(answer.text));
+  return pipe(
+    isJson ? registryErrorTextOf(answer) : Option.some(answer.text),
+    Option.map((text) => text.replace(/[\s\p{Cc}\p{Cf}]+/gu, " ").trim()),
+    Option.filter((text) => text !== ""),
+    Option.map((text) => {
+      const characters = Array.from(text);
+      return characters.length > MOST_QUOTED_CHARACTERS ? `${characters.slice(0, MOST_QUOTED_CHARACTERS).join("")}…` : text;
+    }),
+  );
+}
+
 /**
  * How npm refuses an unpublish its policy doesn't allow: E405 whose error reads "You can no longer unpublish this
  * package.\nFailed criteria:\nhas dependent packages in the registry, has too many downloads\n\nPlease deprecate it
@@ -149,8 +180,7 @@ const encodeAccess = Schema.encodeSync(Schema.Struct({ access: Schema.OptionFrom
 function policyRefusal(answer: RegistryAnswer): Option.Option<ReadonlyArray<string>> {
   if (answer.status < 400 || answer.status >= 500) return Option.none();
   return pipe(
-    Schema.decodeUnknownOption(RegistryError)(answer.text),
-    Option.flatMap(({ error, message }) => Option.orElse(error, () => message)),
+    registryErrorTextOf(answer),
     Option.filter((text) => text.trimStart().startsWith(POLICY_REFUSAL)),
     Option.map((text) => {
       const start = text.indexOf(FAILED_CRITERIA);
@@ -223,26 +253,29 @@ class NpmRegistryImpl implements INpmRegistry {
   *unpublish(input: WriteAsAccount): Effect.fn.Return<WriteAnswer<Unpublished>, RegistryRequestFailed> {
     const operation = `unpublish ${input.packageName}`;
     const url = yield* this.packageUrl(operation, input.packageName);
+    // Either request can fail, so each failure names its own.
+    const reading = `${operation} (GET ?write=true, reading its revision)`;
+    const deleting = `${operation} (DELETE of its revision)`;
     // libnpmpublish's unpublish: both requests carry the account and, after npm's page, its one-time result.
     const read = yield* this.sendWrite(
-      operation,
+      reading,
       pipe(HttpClientRequest.get(`${url}?write=true`), HttpClientRequest.setHeader("accept", "application/json")),
       input,
     );
     if (read.status === "secondFactorRequired") return read;
     if (read.value.status === 404) return { status: "done", value: { status: "missing" } };
-    if (read.value.status !== 200) return yield* this.unexpected(operation, read.value);
-    const document = yield* this.decode(operation, WriteDocument, read.value);
+    if (read.value.status !== 200) return yield* this.unexpected(reading, read.value);
+    const document = yield* this.decode(reading, WriteDocument, read.value);
     if (unpublishedBefore(document)) return { status: "done", value: { status: "missing" } };
     // One DELETE of the current revision removes every version.
-    const deleted = yield* this.sendWrite(operation, HttpClientRequest.delete(`${url}/-rev/${encodeURIComponent(document._rev)}`), input);
+    const deleted = yield* this.sendWrite(deleting, HttpClientRequest.delete(`${url}/-rev/${encodeURIComponent(document._rev)}`), input);
     if (deleted.status === "secondFactorRequired") return deleted;
     if (succeeded(deleted.value)) return { status: "done", value: { status: "unpublished" } };
     // Gone since the read: npm's CLI takes a 404 as unpublished too.
     if (deleted.value.status === 404) return { status: "done", value: { status: "missing" } };
     const maybeCriteria = policyRefusal(deleted.value);
     if (Option.isSome(maybeCriteria)) return { status: "done", value: { status: "refusedByPolicy", criteria: maybeCriteria.value } };
-    return yield* this.unexpected(operation, deleted.value);
+    return yield* this.unexpected(deleting, deleted.value);
   }
 
   *maintainers(packageName: string): Effect.fn.Return<Option.Option<ReadonlyArray<string>>, RegistryRequestFailed> {
@@ -585,7 +618,8 @@ class NpmRegistryImpl implements INpmRegistry {
   }
 
   private *unexpected(operation: string, answer: RegistryAnswer): Effect.fn.Return<never, RegistryRequestFailed> {
-    return yield* registryFailure(operation, `it answered ${answer.status}`);
+    const said = Option.match(npmWordsOf(answer), { onNone: () => "", onSome: (words) => `, saying "${words}"` });
+    return yield* registryFailure(operation, `it answered ${answer.status}${said}`);
   }
 
   private *unexpectedTrustAnswer(operation: string, answer: RegistryAnswer): Effect.fn.Return<never, RegistryRequestFailed> {

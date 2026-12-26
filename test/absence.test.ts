@@ -262,6 +262,38 @@ describe("a removal", () => {
       reason: expect.stringContaining(reason),
     });
   });
+
+  const DELETE_REFUSED = "npm registry: could not unpublish site (DELETE of its revision): it answered 403";
+  test.each([
+    { name: "a JSON error", body: '{"error":"You do not have permission to unpublish site"}', said: ', saying "You do not have permission to unpublish site"' },
+    { name: "a JSON message, with no error", body: '{"message":"Forbidden"}', said: ', saying "Forbidden"' },
+    { name: "a JSON error and message", body: '{"error":"first","message":"second"}', said: ', saying "first"' },
+    { name: "text over several lines", body: "Forbidden:\r\n  not\tyours\u0007\u202e", said: ', saying "Forbidden: not yours"' },
+    { name: "JSON naming neither", body: '{"ok":false}', said: "" },
+    { name: "a blank JSON error", body: '{"error":" \\n "}', said: "" },
+    { name: "JSON that isn't an object", body: '["Forbidden"]', said: "" },
+    { name: "an empty body", body: "", said: "" },
+    { name: "only whitespace", body: " \r\n\t", said: "" },
+  ])("npm refusing the DELETE with $name is refused naming the DELETE, its status and npm's own words", async ({ body, said }) => {
+    expect(await remove('{"_rev":"1-a","versions":{"1.0.0":{}}}', text(body, 403))).toEqual({ status: "refused", reason: `${DELETE_REFUSED}${said}` });
+  });
+
+  test("npm's words past 300 characters are cut", async () => {
+    const words = `${"a".repeat(299)}bcd`;
+    expect(await remove('{"_rev":"1-a","versions":{"1.0.0":{}}}', text(`{"error":"${words}"}`, 403))).toEqual({
+      status: "refused",
+      reason: `${DELETE_REFUSED}, saying "${"a".repeat(299)}b…"`,
+    });
+  });
+
+  test("npm refusing the read of the revision is refused naming the GET, and deletes nothing", async () => {
+    answer = () => text('{"error":"Forbidden"}', 403);
+    expect(await call("packages:remove", onPackage("site"))).toEqual({
+      status: "refused",
+      reason: 'npm registry: could not unpublish site (GET ?write=true, reading its revision): it answered 403, saying "Forbidden"',
+    });
+    expect(sent("DELETE")).toEqual([]);
+  });
 });
 
 describe("what the component keeps", () => {

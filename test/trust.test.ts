@@ -59,9 +59,11 @@ describe("npm refusing the connection's token on a trusted-publisher call", () =
     expect(message).not.toContain(ACCOUNT_TOKEN);
   });
 
-  test("any other refusal still names only npm's status", async () => {
+  test("any other refusal names npm's status and npm's own words", async () => {
     status = 500;
-    expect(await failure((npm) => npm.listTrustedPublishers(input))).toBe("npm registry: could not list the trusted publishers of example: it answered 500");
+    expect(await failure((npm) => npm.listTrustedPublishers(input))).toBe(
+      'npm registry: could not list the trusted publishers of example: it answered 500, saying "Forbidden"',
+    );
     status = 403;
   });
 });
