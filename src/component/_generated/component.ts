@@ -194,6 +194,46 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      schema: FunctionReference<
+        "query",
+        "internal",
+        {},
+        Array<{
+          provider: string;
+          resourceTypes: Array<{
+            changes: any;
+            description: string;
+            idParts?: Array<string>;
+            label: string;
+            module: string;
+            name: string;
+            operations: Array<{
+              args: Record<string, { fieldType: any; optional: boolean }>;
+              authorizeAt?: "createdIn";
+              idArguments: Array<{
+                argument: string;
+                permission: string;
+                resourceType: string;
+              }>;
+              name: string;
+              requires: string;
+              returns: any;
+            }>;
+            parent: any;
+            permissions: Array<string>;
+            requires: {
+              create: string;
+              get: string;
+              list: string;
+              remove: string;
+              update: string;
+            };
+            resource: any;
+            spec: any;
+          }>;
+        }>,
+        Name
+      >;
       status: FunctionReference<
         "query",
         "internal",

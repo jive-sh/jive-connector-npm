@@ -1,5 +1,5 @@
 import { v } from "convex/values";
-import { packageRegistry } from "jive-abstract-resource-provider-package-registry";
+import { packageRegistry } from "jive-resource-provider-package-registry";
 import type { Doc } from "./_generated/dataModel";
 import { internalMutation, internalQuery, mutation, query, type QueryCtx } from "./_generated/server";
 import { trustRequest, trustSetupArgs, trustTarget, type TrustTarget } from "./trustState";

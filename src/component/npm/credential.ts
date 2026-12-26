@@ -1,5 +1,5 @@
 import type { ResourceTypeRef, SystemRequest } from "jive-abstract-connector";
-import { packageRegistry } from "jive-abstract-resource-provider-package-registry";
+import { packageRegistry } from "jive-resource-provider-package-registry";
 
 /**
  * How long a session from npm's login lasts: "when you use `npm login` you'll receive a two-hour session token"

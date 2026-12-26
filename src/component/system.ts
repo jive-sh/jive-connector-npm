@@ -2,7 +2,7 @@ import { submitOrgPasskey } from "./npm/orgPasskey";
 import { endWebSession, pollWebApproval, webApproval } from "./npm/webLogin";
 import { Effect, Option, pipe } from "effect";
 import type { ConnectorSystem, SystemCall, SystemFailure } from "jive-abstract-connector";
-import type { packageRegistry } from "jive-abstract-resource-provider-package-registry";
+import type { packageRegistry } from "jive-resource-provider-package-registry";
 import { npmBlob, parseNpmBlob } from "../blob";
 import { npmIdentity } from "../identity";
 import { PIPELINE_WORKFLOW_FILE } from "../oidc";

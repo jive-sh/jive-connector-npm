@@ -2,7 +2,7 @@
 
 A Jive connector to npm. An organization connects its npm account once, and Jive then creates its packages, decides which GitHub workflows may publish each one, and hands a deploy job an npm token that can publish only that job's package, for about an hour. Nobody copies an npm token into a CI secret, and the account's own credential never leaves the connector.
 
-It is a Convex component. It implements one provider kind, `package-registry` from `jive-abstract-resource-provider-package-registry`, with two resource types:
+It is a Convex component. It implements one provider kind, `package-registry` from `jive-resource-provider-package-registry`, with two resource types:
 
 | Resource type | Permissions | What it is |
 | --- | --- | --- |

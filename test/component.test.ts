@@ -1045,3 +1045,21 @@ describe("passkeyReference setup metadata and verification tracking", () => {
     });
   });
 });
+
+test("connection.schema exposes the package-registry provider and organization and package resource types", async () => {
+  const providers = await t.query(query("connection:schema"), {});
+  expect(
+    providers.map((entry: { readonly provider: string; readonly resourceTypes: ReadonlyArray<{ readonly name: string; readonly module: string }> }) => ({
+      provider: entry.provider,
+      resourceTypes: entry.resourceTypes.map(({ name, module }) => ({ name, module })),
+    })),
+  ).toEqual([
+    {
+      provider: "package-registry",
+      resourceTypes: [
+        { name: "organization", module: "organizations" },
+        { name: "package", module: "packages" },
+      ],
+    },
+  ]);
+});
