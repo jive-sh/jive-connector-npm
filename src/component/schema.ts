@@ -43,9 +43,9 @@ export default defineSchema({
   }).index("by_package_name", ["packageName"]),
 
   /**
-   * The organization's passkey reference, internal signer handle, and per-connection registration state for npm.
-   * The private key stays sealed on the organization server; signing invokes `signerHandle` (`keys:signPasskeyInternal`)
-   * in-process via `ctx.runAction` with no HTTP loopback.
+   * Which credential the organization's passkey is on npm. `signerHandle` and `verifiedConnections` are only in rows
+   * 0.4.0 wrote, and nothing reads them: the handle's function is gone, and a verification was the person's word, not
+   * npm's. jive-abstract-connector keeps the signer (`passkeySigners`) and each proven step (`completedSetupSteps`).
    */
   passkeyReferences: defineTable({
     organization: v.string(),

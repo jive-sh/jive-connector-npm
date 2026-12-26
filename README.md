@@ -44,32 +44,32 @@ A connection stored by `jive-connector-package-registry-npm` 0.8.1 or earlier ha
 
 The installing app verifies the caller’s organization and role. An owner connects the organization's npm account with `deviceSignIn.start`, giving the checked resource types, then calls `deviceSignIn.poll` until the person approves npm's browser login. The component checks the session with npm, seals it, and answers the connection ID that identifies the connection in every later call.
 
-### Register the organization passkey (v1 connect flow)
+### Account status
 
-Organization passkeys (P-256) and SSH keys (Ed25519) live on each organization's own Convex server
-(`jive-abstract-organization@0.33.0`, `keys:*`), sealed under `CONNECTION_KEY`. Central-server organization passkey
-APIs (`signingPasskey`, `accountKeys.orgKeychain`, and `POST /org-passkey/npm`) are retired
-([jive-sh/server#7](https://github.com/jive-sh/server/pull/7)).
+`connection.forOrganization({ organization })` lists the organization's npm accounts, each with a `status`:
 
-For v1 passkey registration, Jive dropped browser extension page-flow automation
-([jive-sh/jive-abstract-connector#3](https://github.com/jive-sh/jive-abstract-connector/issues/3),
-[jive-sh/extension#1](https://github.com/jive-sh/extension/issues/1)) and embedded WebViews, and retired the manual
-"Approve on npm" / 5-minute 2FA skip UI ([jive-sh/app#13](https://github.com/jive-sh/app/pull/13)). After npm login
-completes, the organization registers its Jive passkey on npm's 2FA settings page using a validated deep link, concise
-setup instructions, and the Jive app acting as a native OS Passkey Provider (Android 14+ `CredentialProviderService`,
-iOS 17+ and macOS 14+ `ASCredentialProviderViewController`). On native devices, the Jive app (`0.11.0+`) checks live OS
-passkey provider state (`CredentialManager.isEnabledCredentialProviderService` / `ASCredentialIdentityStore`), gates
-the npm 2FA deep link behind a blocking Step 1 Settings button, and reports `passkeyProviderEnabled` on native sessions
-to `@jive-sh/server` so desktop and mobile web (`jive.sh`) reactively detect whether at least one user device has Jive
-enabled (enabling same-device or cross-device WebAuthn QR passkey registration without localhost probes or Universal
-Link hacks).
+| Status | When |
+| --- | --- |
+| `Connected` | npm accepts the sign-in, and the organization's passkey is one of the account's security keys. |
+| `SetupIncomplete` | The passkey step isn't proven yet. `missing` names the step, `passkey`. |
+| `SignInExpired` | npm refused the account's token on some call. A new sign-in clears it. |
 
-The connector provides pure helpers (`npmTfaSetupUrl`, `npmPasskeySetup`, `npmPasskeySetupInstructions`) and component
-functions on `passkeyReference`:
+A sign-in expires only on npm's 401 "the token is invalid" ([npm's API](https://api-docs.npmjs.com/)). A 401 that asks for a one-time password, the security-key page or another address doesn't count ([how npm's client tells them apart](https://github.com/npm/npm-registry-fetch/blob/main/lib/check-response.js)), and neither does a 403, a 429, a 5xx answer or a timeout. The connector learns this from the calls it makes anyway. npm ends a session after two hours without telling anyone, so an account nobody uses keeps its last status until the next call.
 
-- `passkeyReference.setupStatus({ organization, connection })` and `passkeyReference.setupStatuses({ organization })` return the validated npm TFA setup URL (`https://www.npmjs.com/settings/<account>/tfa`), onboarding instructions (`"Click Add Security Key and choose Jive (<org>)"`), whether the internal org signer handle is wired (`signerConfigured`), the stored `passkeyId`, and whether this npm connection's passkey has been verified (`verified`, `verifiedAt`).
-- `passkeyReference.markVerified({ organization, connection, passkeyId })` records that the organization passkey (`credentialId`) is registered on that npm connection while preserving the configured signer handle. On organization servers, `connectors:markPasskeyVerified` currently verifies that the organization server holds a passkey for `www.npmjs.com` before calling `markVerified`; tightening verification to confirm the organization's exact `credentialId` live on npm (along with live Cloudflare challenge verification) is tracked in [jive-sh/jive-connector-npm#5](https://github.com/jive-sh/jive-connector-npm/issues/5).
-- `passkeyReference.configureSigner({ organization, signerHandle, passkeyId? })` registers (or clears with `null`) the Convex `FunctionHandle<"action">` pointing to the installing organization server's internal `keys:signPasskeyInternal` action (created with `createFunctionHandle(internal.keys.signPasskeyInternal)`).
+### Add the organization's passkey to the npm account
+
+npm asks for a security key before a guarded write. The organization's passkey can be that key, so no person has to approve each write. The organization's server holds the key; the connector never does.
+
+1. A person opens the step's `url`, `https://www.npmjs.com/settings/<account>/tfa`, and follows its instructions: "Click Add Security Key and choose Jive (<org>)". `connection.forOrganization` gives both in the account's `setup`.
+2. An owner completes the step. The organization's server calls `connection.completeSetupStep({ connection, organization, step: "passkey" })`.
+3. The connector asks npm to list the trusted publishers of a package the account may write to. npm puts its security-key page in front of that list, as [`npm trust list`](https://github.com/npm/cli/blob/latest/lib/commands/trust/list.js) shows. The organization's passkey answers the page.
+4. The step is done once npm approves. Nothing changes at npm, and the one-time result npm gives is not used.
+
+The step stays incomplete, with a reason, when npm lists other keys for the account, doesn't confirm the key, doesn't ask for one, or shows a bot check, and when the account may write to no package yet. A real guarded write that npm approves with the passkey completes the step too.
+
+The connector's identity declares `passkeySites: ["www.npmjs.com"]`. The organization's server signs for that site and no other when this connector asks.
+
+`passkeyReference.note({ organization, passkeyId })` stores which credential the passkey is, for an approval a person has to give.
 
 Use `connection.allow` to assign grants to a verified holder such as `repository:<id>`. A grant names a resource type, resource instance, and permission. Creation and reads use the `package` grant with `publish` permission. Updates and removal use `administer`. npm exposes no immutable resource ID, so a grant requiring one fails closed.
 
@@ -101,7 +101,7 @@ A package whose publisher `trustSetup` already verified is ready without any cal
 
 The component keeps a publisher that has published or one it registered within the past 47 hours. It replaces an older unvalidated publisher because npm expires configurations after two days without a first publish. The app derives the publisher repository, workflow, and environment from verified context. Scope listings require an account holder with a grant. The app must restrict that call to organization administrators.
 
-A guarded write asks the installing organization server to sign with the organization's passkey directly via an internal Convex function handle (`OrgPasskeySignerHandle`, targeting `keys:signPasskeyInternal`). The connector fetches npm's security-key page, calls `ctx.runAction(signerHandle, { rpId: "www.npmjs.com", credentialId?, signedBytes })` in-process (no HTTP loopback and no `CONNECTION_KEY` sealing over HTTP), posts the WebAuthn assertion npm's own page posts, and resubmits the write with the one-time result. It never holds the private key. The installing organization wires the handle once via `passkeyReference.configureSigner({ organization, signerHandle })`, and `trustSetup.poll` also accepts an optional per-call `passkeySignerHandle`. When npm accepts the assertion, the connector records the signed `credentialId` (and marks the connection verified when known). When the page is a challenge, no signer handle is configured, or the organization has no passkey for `www.npmjs.com`, the write returns `passkeyApproval` with the page and the passkey reference, when the connection has one. `trustSetup` does the same for a batch of trusted publishers and, while it is still waiting on that page, includes `rpId`. A removal returns `personNeeded` with the page instead, as [Remove a package](#remove-a-package) describes. The token for the connected account stays sealed in the component between calls. `packages.get`, `list`, `update`, and `remove` use the same grant gate. npm requires a person to create or remove an organization.
+A guarded write asks the organization's server to sign with the organization's passkey. The connector fetches npm's security-key page, has the server sign it for `www.npmjs.com`, posts what npm's own page posts, and sends the write again with npm's one-time result. It never holds the private key. The server gives the connector its signer once, through `connection.configurePasskeySigner`. When the page is a bot check, no signer is configured, or the organization has no passkey for `www.npmjs.com`, the write returns `passkeyApproval` with the page and the passkey reference, when the connection has one. `trustSetup` does the same for a batch of trusted publishers and, while it is still waiting on that page, includes `rpId`. A removal returns `personNeeded` with the page instead, as [Remove a package](#remove-a-package) describes. The token for the connected account stays sealed in the component between calls. `packages.get`, `list`, `update`, and `remove` use the same grant gate. npm requires a person to create or remove an organization.
 
 ## Publish from a job
 
@@ -136,7 +136,7 @@ The connector makes the two requests that `npm unpublish <name> --force` makes. 
 | `personNeeded` | npm asks for its security key. A person approves npm's page at `url`, and then the caller calls `remove` again. |
 | `refused` | The caller has no grant, the package is bound to another repository, another call is changing the package, or npm's unpublish policy keeps the package. The reason says which. |
 
-**npm's second factor.** npm may answer the delete with its security-key page. The connector then asks the installing organization server to sign that page with the organization's passkey via its configured internal `keys:signPasskeyInternal` handle, as it does for other guarded writes. If npm accepts the passkey, the connector deletes again with npm's one-time result in the `npm-otp` header. If no signer handle is configured or the organization has no npm passkey, the removal answers `personNeeded` with npm's page. In `jive-abstract-connector` 0.10.0 a removal has no `passkeyApproval` answer, so a person approves the page instead. The connector remembers the page. While npm's page still waits, the next `remove` answers `personNeeded` again and deletes nothing. Once the page is approved, the next `remove` reads the revision again and deletes it with the one-time result.
+**npm's second factor.** npm may answer the delete with its security-key page. The connector then asks the organization's server to sign that page with the organization's passkey, as it does for other guarded writes. If npm accepts the passkey, the connector deletes again with npm's one-time result in the `npm-otp` header. If no signer is configured or the organization has no npm passkey, the removal answers `personNeeded` with npm's page. In `jive-abstract-connector` 0.10.0 a removal has no `passkeyApproval` answer, so a person approves the page instead. The connector remembers the page. While npm's page still waits, the next `remove` answers `personNeeded` again and deletes nothing. Once the page is approved, the next `remove` reads the revision again and deletes it with the one-time result.
 
 **npm's unpublish policy.** npm removes a package published more than 72 hours ago only when all of these hold: no other package in the public registry depends on it, it had fewer than 300 downloads over the last week, and it has a single owner ([npm Unpublish Policy](https://docs.npmjs.com/policies/unpublish#packages-published-more-than-72-hours-ago)). A package published in the last 72 hours needs only the first. When npm refuses, `remove` answers `refused` and names each condition npm says failed, in npm's own words, such as "it has dependent packages in the registry". Nothing changes at npm or in the component. The connector never asks npm again on its own. Call `remove` again once the condition no longer holds, for example after the dependent package is removed.
 
@@ -175,3 +175,5 @@ refuses pasted granular tokens and requires npm browser device sign-in (`deviceS
 ## Verify locally
 
 The component tests use in-memory Convex and a loopback registry and signing key set. They cover the device sign-in, which resource types a token covers, permission checks, repository binding, retained rows, provisioning claims, exchange results, and package removal. The removal tests answer with npm's recorded refusals of an unpublish, and with documents shaped like npm's recorded answers for a live package and an unpublished one. The `jive-connector cicd audit` hook installs the packed component into the example app and pushes it to a local Convex backend. `test/registry.test.ts` then calls the component through that app inside Convex's runtime.
+
+0.5.0 needs `jive-abstract-connector` 0.14.0 and `jive-abstract-organization` 0.36.0. It replaces `passkeyReference.setupStatus`, `setupStatuses`, `markVerified` and `configureSigner` with `connection.forOrganization`, `completeSetupStep` and `configurePasskeySigner`, and `trustSetup.poll` no longer takes `passkeySignerHandle`. 0.4.0 took a person's word that the passkey was added. That isn't carried over, so an account reads `SetupIncomplete` until npm proves the key.

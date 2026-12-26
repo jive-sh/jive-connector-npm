@@ -3,6 +3,7 @@ import { verify as verifySignature } from "node:crypto";
 import { convexTest } from "convex-test";
 import { actionGeneric, createFunctionHandle, makeFunctionReference } from "convex/server";
 import { v } from "convex/values";
+import * as connectionModule from "../src/component/connection";
 import * as passkeyReference from "../src/component/passkeyReference";
 import * as resource from "../src/component/resource";
 import schema from "../src/component/schema";
@@ -283,7 +284,7 @@ test("trustSetup automatically approves npm 2FA via the internal org signer hand
 
   const keysModule = {
     signPasskeyInternal: actionGeneric({
-      args: { rpId: v.string(), credentialId: v.optional(v.string()), signedBytes: v.bytes() },
+      args: { key: v.string(), rpId: v.string(), credentialId: v.optional(v.string()), signedBytes: v.bytes() },
       returns: v.object({ credentialId: v.string(), publicKeySpki: v.string(), signature: v.bytes() }),
       handler: async (_ctx, args) => {
         signCalls++;
@@ -304,6 +305,7 @@ test("trustSetup automatically approves npm 2FA via the internal org signer hand
     "/convex/resource.ts": async () => resource,
     "/convex/trustData.ts": async () => trustData,
     "/convex/trustSetup.ts": async () => trustSetup,
+    "/convex/connection.ts": async () => connectionModule,
     "/convex/keys.ts": async () => keysModule,
   });
 
@@ -416,6 +418,7 @@ test("trustSetup automatically approves npm 2FA via the internal org signer hand
 
   try {
     const handle = await t.action(makeFunctionReference<"action">("keys:makeHandle"), {});
+    await t.mutation(makeFunctionReference<"mutation">("connection:configurePasskeySigner"), { organization, signer: handle, key: "npm-connector-key" });
     const identity = { connection, organization, owner: "jive-owner", firstRelease: true as const };
     const started = await t.action(runStart, { ...identity, targets: [target] });
     if (started.status !== "waiting") throw new Error("Expected login wait");
@@ -428,7 +431,6 @@ test("trustSetup automatically approves npm 2FA via the internal org signer hand
         ...identity,
         requestId: started.requestId,
         permitted: [target],
-        passkeySignerHandle: handle,
       });
       if (reply.status === "waiting" && reply.url.includes("/auth/")) challengeWaits++;
       if (reply.status === "done" || reply.status === "refused") break;
@@ -439,15 +441,9 @@ test("trustSetup automatically approves npm 2FA via the internal org signer hand
     expect(published).toBe(true);
     expect(configured.has("auto-trusted")).toBe(true);
 
-    // Successful automated 2FA signing also marks this npm connection verified.
-    const status = await t.query(makeFunctionReference<"query">("passkeyReference:setupStatus"), { organization, connection });
-    expect(status).toMatchObject({
-      status: "ready",
-      account,
-      tfaSetupUrl: `https://www.npmjs.com/settings/${account}/tfa`,
-      passkeyId: credentialId,
-      verified: true,
-    });
+    // npm approving a page the passkey answered proves this account's setup step.
+    const [listed] = await t.query(makeFunctionReference<"query">("connection:forOrganization"), { organization });
+    expect(listed).toMatchObject({ connection, status: { _tag: "Connected" }, setup: [{ step: "passkey", completedAt: expect.any(Number) }] });
   } finally {
     Date.now = prevNow;
     server.stop(true);

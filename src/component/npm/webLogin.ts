@@ -1,3 +1,4 @@
+import { Option } from "effect";
 import type { DeviceCodeGrant } from "jive-abstract-connector";
 import { NPM_SESSION_MINUTES } from "./credential";
 
@@ -25,22 +26,22 @@ function queryUrl(value: unknown, origin: string, prefix: string): URL | null {
 }
 
 /** An approved npm browser login needs only the link; the registry's separate polling URL stays sealed in the component. */
-export async function beginWebLogin(registryUrl?: string): Promise<DeviceCodeGrant | null> {
+export async function beginWebLogin(registryUrl?: string): Promise<Option.Option<DeviceCodeGrant>> {
   const startedAt = Date.now();
   const base = registry(registryUrl);
   const response = await fetch(new URL("/-/v1/login", base), {
     method: "POST", redirect: "manual", signal: AbortSignal.timeout(20_000),
     headers: { "content-type": "application/json", "npm-auth-type": "web", accept: "application/json" }, body: "{}",
   });
-  if (!response.ok) return null;
+  if (!response.ok) return Option.none();
   const { loginUrl, doneUrl } = await response.json();
   const browser = queryUrl(loginUrl, NPM_LOGIN_ORIGIN, "/login");
   const poll = queryUrl(doneUrl, base.origin, "/-/");
-  if (browser === null || poll === null || browser.href === poll.href) return null;
-  return {
-    deviceCode: JSON.stringify({ poll: poll.href, startedAt }), userCode: "",
-    verificationUrlComplete: browser.href, expiresAt: startedAt + LOGIN_WINDOW_MS, intervalMs: POLL_MS,
-  };
+  if (browser === null || poll === null || browser.href === poll.href) return Option.none();
+  return Option.some({
+    deviceCode: JSON.stringify({ poll: poll.href, startedAt }), userCode: "", maybeVerificationUrl: Option.none(),
+    maybeVerificationUrlComplete: Option.some(browser.href), expiresAt: startedAt + LOGIN_WINDOW_MS, intervalMs: POLL_MS,
+  });
 }
 
 export async function pollWebLogin(deviceCode: string, registryUrl?: string): Promise<WebLoginAnswer> {

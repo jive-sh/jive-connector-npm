@@ -3,7 +3,6 @@ export { npmBlob, type NpmBlob } from "../blob";
 export {
   approveNpmSecurityKey,
   isNpmAccountName,
-  isPasskeySignerHandle,
   NPM_RP_ID,
   npmPasskeySetup,
   npmPasskeySetupInstructions,
@@ -12,9 +11,6 @@ export {
   type NpmSecurityKeyResult,
   type NpmSecurityKeySign,
   type NpmSecurityKeySigner,
-  type OrgPasskeySignArgs,
-  type OrgPasskeySignerHandle,
-  type OrgPasskeySignResult,
 } from "../npmSecurityKey";
 export { NPM_AUDIENCE, PIPELINE_WORKFLOW_FILE } from "../oidc";
 export { verifyNpmPublishJob } from "../component/npm/githubIdToken";

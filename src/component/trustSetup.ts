@@ -1,6 +1,6 @@
 import { v } from "convex/values";
 import { Effect, Option } from "effect";
-import { open, seal } from "jive-abstract-connector";
+import { openCredential, sealCredential } from "jive-abstract-connector";
 import { NPM_RP_ID } from "../npmSecurityKey";
 import { PIPELINE_WORKFLOW_FILE } from "../oidc";
 import { api, internal } from "./_generated/api";
@@ -8,7 +8,7 @@ import type { Doc, Id } from "./_generated/dataModel";
 import { action, env, internalAction, type ActionCtx } from "./_generated/server";
 import { npmRegistryLayer } from "./npm/impl";
 import { NpmRegistry, type SecondFactorRequired } from "./npm/interface";
-import { submitOrgPasskey } from "./npm/orgPasskey";
+import { passkeyAccepted, submitOrgPasskey, type SubmitOrgPasskeyResult } from "./npm/orgPasskey";
 import { beginWebLogin, endWebSession, pollWebApproval, pollWebLogin, webApproval } from "./npm/webLogin";
 import { PLACEHOLDER_VERSION, placeholderDescription } from "./placeholder";
 import { trustSetupArgs, trustSetupReply, trustTarget, type TrustSetupReply, type TrustTarget } from "./trustState";
@@ -40,7 +40,7 @@ const binding = (input: Pick<RequestRow, "organization" | "owner" | "connection"
     ...(input.firstRelease ? ["first-release"] : [])]);
 
 async function saveState(ctx: ActionCtx, row: RequestRow, leaseId: string, state: State): Promise<TrustSetupReply> {
-  const secret = await seal(env.CONNECTION_KEY, JSON.stringify(state), binding(row));
+  const secret = await sealCredential(Option.fromUndefinedOr(env.CONNECTION_KEY), JSON.stringify(state), binding(row));
   if (typeof secret === "string") return refused("The npm approval session could not be saved.");
   if (!await ctx.runMutation(internal.trustData.save, { requestId: row._id, leaseId, secret })) return refused("The npm approval session ended.");
   const page = state.kind === "login" ? state.page : state.approval?.page;
@@ -48,7 +48,7 @@ async function saveState(ctx: ActionCtx, row: RequestRow, leaseId: string, state
 }
 
 async function readState(row: RequestRow): Promise<State | null> {
-  const opened = await open(env.CONNECTION_KEY, row.secret, binding(row));
+  const opened = await openCredential(Option.fromUndefinedOr(env.CONNECTION_KEY), row.secret, binding(row));
   return typeof opened === "string" ? null : JSON.parse(opened.plaintext) as State;
 }
 
@@ -94,11 +94,12 @@ export const start = action({
         await end(ctx, claimed.row, leaseId, state);
       }
     }
-    const login = await beginWebLogin(registry()).catch(() => null);
-    if (!login?.verificationUrlComplete) return refused("npm could not start the approval session.");
+    const maybeLogin = await beginWebLogin(registry()).catch(() => Option.none());
+    const maybePage = Option.flatMap(maybeLogin, (login) => login.maybeVerificationUrlComplete);
+    if (Option.isNone(maybeLogin) || Option.isNone(maybePage)) return refused("npm could not start the approval session.");
     const pending = { ...args, account: account.name, expiresAt: Date.now() + TTL };
-    const state: State = { kind: "login", page: login.verificationUrlComplete, login: login.deviceCode, notBefore: Date.now() + LOGIN_POLL_MS };
-    const secret = await seal(env.CONNECTION_KEY, JSON.stringify(state), binding(pending));
+    const state: State = { kind: "login", page: maybePage.value, login: maybeLogin.value.deviceCode, notBefore: Date.now() + LOGIN_POLL_MS };
+    const secret = await sealCredential(Option.fromUndefinedOr(env.CONNECTION_KEY), JSON.stringify(state), binding(pending));
     if (typeof secret === "string") return refused("The npm approval session could not be saved.");
     const requestId = await ctx.runMutation(internal.trustData.install, { ...pending, secret });
     if (requestId === null) return refused("An npm approval is already in progress or its grants changed.");
@@ -109,6 +110,10 @@ export const start = action({
 
 const publisher = (target: TrustTarget) =>
   ({ provider: "github" as const, repository: target.repository, workflowFile: PIPELINE_WORKFLOW_FILE, environment: target.environment });
+
+const answerPage = (ctx: ActionCtx, { organization }: Pick<RequestRow, "organization">, pageUrl: string): Promise<SubmitOrgPasskeyResult> =>
+  submitOrgPasskey(ctx, { organization, pageUrl, maybeCredentialId: Option.none() })
+    .catch(() => ({ submitted: false, reason: "the organization's passkey could not answer npm" }));
 
 async function publishPlaceholder(ctx: ActionCtx, target: TrustTarget, account: Account, username: string, otp?: string) {
   const { packageName, repositoryId: codeRepositoryId } = target;
@@ -146,7 +151,6 @@ async function resume(
   leaseId: string,
   state: State,
   permitted: TrustTarget[],
-  passkeySignerHandle?: string,
 ): Promise<TrustSetupReply> {
   const stop = async (reason: string) => {
     await end(ctx, row, leaseId, state);
@@ -156,10 +160,7 @@ async function resume(
   if (state.kind === "login") {
     let current = state;
     if (current.securityKeyAttempted !== true) {
-      await submitOrgPasskey(ctx, row.organization, current.page, {
-        connection: row.connection,
-        ...(passkeySignerHandle === undefined ? {} : { signerHandle: passkeySignerHandle }),
-      }).catch(() => ({ submitted: false as const, reason: "the organization's passkey could not answer npm" }));
+      await answerPage(ctx, row, current.page);
       current = { ...current, securityKeyAttempted: true };
     }
     const login = await pollWebLogin(current.login, registry());
@@ -208,13 +209,13 @@ async function resume(
     const page = result as SecondFactorRequired;
     const approval = webApproval(page.pageUrl, page.resultUrl, registry());
     if (approval === null) return stop("npm returned an unsupported approval step.");
-    const signed = await submitOrgPasskey(ctx, row.organization, approval.page, {
-      connection: row.connection,
-      ...(passkeySignerHandle === undefined ? {} : { signerHandle: passkeySignerHandle }),
-    }).catch(() => ({ submitted: false as const, reason: "the organization's passkey could not answer npm" }));
+    const signed = await answerPage(ctx, row, approval.page);
     if (signed.submitted) {
       const polled = await pollWebApproval(approval.poll, registry());
-      if (polled.status === "approved") result = await ask(polled.otp);
+      if (polled.status === "approved") {
+        await passkeyAccepted(ctx, { organization: row.organization, connection: row.connection, credentialId: signed.credentialId });
+        result = await ask(polled.otp);
+      }
     }
     if (result.status === "secondFactorRequired") {
       const passkeyId = await ctx.runQuery(internal.passkeyReference.forOrganization, { organization: row.organization });
@@ -232,9 +233,9 @@ async function resume(
 }
 
 export const poll = action({
-  args: { ...requestArgs, permitted: v.array(trustTarget), passkeySignerHandle: v.optional(v.string()) },
+  args: { ...requestArgs, permitted: v.array(trustTarget) },
   returns: trustSetupReply,
-  handler: async (ctx, { permitted, passkeySignerHandle, ...args }): Promise<TrustSetupReply> => {
+  handler: async (ctx, { permitted, ...args }): Promise<TrustSetupReply> => {
     const leaseId = crypto.randomUUID();
     const claimed = await ctx.runMutation(internal.trustData.lock, { ...args, leaseId });
     if (claimed === null) return refused("This npm approval already ended. Start again to get a new link.");
@@ -246,7 +247,7 @@ export const poll = action({
       return refused("The npm approval session could not be read.");
     }
     try {
-      return await resume(ctx, row, leaseId, state, permitted, passkeySignerHandle);
+      return await resume(ctx, row, leaseId, state, permitted);
     } catch {
       await end(ctx, row, leaseId, state);
       return refused("npm could not verify trusted publishing. Try again.");

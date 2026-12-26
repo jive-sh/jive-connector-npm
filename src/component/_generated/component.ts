@@ -41,6 +41,22 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         null,
         Name
       >;
+      completeSetupStep: FunctionReference<
+        "action",
+        "internal",
+        { connection: string; organization: string; step: string },
+        | { status: "completed" }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
+      configurePasskeySigner: FunctionReference<
+        "mutation",
+        "internal",
+        { key: string; organization: string; signer: string },
+        null,
+        Name
+      >;
       connect: FunctionReference<
         "action",
         "internal",
@@ -99,6 +115,19 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           connection: string;
           expiresAt: number | null;
           resources: Array<{ provider: string; resourceType: string }>;
+          setup: Array<{
+            _tag: "OrganizationPasskey";
+            completedAt?: number;
+            instructions: string;
+            rpId: string;
+            signerConfigured: boolean;
+            step: string;
+            url?: string;
+          }>;
+          status:
+            | { _tag: "Connected" }
+            | { _tag: "SetupIncomplete"; missing: Array<string> }
+            | { _tag: "SignInExpired" };
         }>,
         Name
       >;
@@ -551,72 +580,11 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       >;
     };
     passkeyReference: {
-      configureSigner: FunctionReference<
-        "mutation",
-        "internal",
-        {
-          organization: string;
-          passkeyId?: string;
-          signerHandle: string | null;
-        },
-        null,
-        Name
-      >;
-      markVerified: FunctionReference<
-        "mutation",
-        "internal",
-        { connection: string; organization: string; passkeyId: string },
-        | {
-            account: string;
-            connection: string;
-            passkeyId: string;
-            status: "verified";
-            verifiedAt: number;
-          }
-        | { reason: string; status: "refused" },
-        Name
-      >;
       note: FunctionReference<
         "mutation",
         "internal",
         { organization: string; passkeyId: string },
         null,
-        Name
-      >;
-      setupStatus: FunctionReference<
-        "query",
-        "internal",
-        { connection: string; organization: string },
-        | { status: "missing" }
-        | {
-            account: string;
-            connection: string;
-            instructions: string;
-            passkeyId: string | null;
-            rpId: string;
-            signerConfigured: boolean;
-            status: "ready";
-            tfaSetupUrl: string | null;
-            verified: boolean;
-            verifiedAt: number | null;
-          },
-        Name
-      >;
-      setupStatuses: FunctionReference<
-        "query",
-        "internal",
-        { organization: string },
-        Array<{
-          account: string;
-          connection: string;
-          instructions: string;
-          passkeyId: string | null;
-          rpId: string;
-          signerConfigured: boolean;
-          tfaSetupUrl: string | null;
-          verified: boolean;
-          verifiedAt: number | null;
-        }>,
         Name
       >;
     };
@@ -708,7 +676,6 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           firstRelease?: true;
           organization: string;
           owner: string;
-          passkeySignerHandle?: string;
           permitted: Array<{
             environment: string;
             packageName: string;

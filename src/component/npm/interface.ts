@@ -1,10 +1,14 @@
 import { Context, Data, type Effect, type Option } from "effect";
 import type { Account, TrustedPublisher, TrustedPublisherClaims } from "../validators";
 
-/** The registry answered something other than what the operation expects, or could not be reached. */
+/**
+ * The registry answered something other than what the operation expects, or could not be reached. `signInExpired`: it
+ * said the account's token is no longer valid.
+ */
 export class RegistryRequestFailed extends Data.TaggedError("RegistryRequestFailed")<{
   readonly operation: string;
   readonly detail: string;
+  readonly signInExpired?: true;
 }> {
   override get message(): string {
     return `npm registry: could not ${this.operation}: ${this.detail}`;
@@ -81,6 +85,11 @@ export interface INpmRegistry {
     WriteAnswer<boolean>,
     RegistryRequestFailed
   >;
+  /**
+   * Asks npm to list the package's trusted publishers only for the security-key page npm puts in front of it. It changes
+   * nothing at npm. `done` when npm listed them without asking for the key.
+   */
+  askForSecurityKey(input: AsAccount): Effect.fn.Return<WriteAnswer<void>, RegistryRequestFailed>;
   /** Adds a trusted publisher allowed to publish the package. */
   addTrustedPublisher(input: WriteAsAccount & { readonly claims: TrustedPublisherClaims }): Effect.fn.Return<
     WriteAnswer<void>,
@@ -93,6 +102,8 @@ export interface INpmRegistry {
   setAccess(input: WriteAsAccount & { readonly access: PackageAccess }): Effect.fn.Return<WriteAnswer<void>, RegistryRequestFailed>;
   /** The names of the packages an npm organization has. */
   packagesOf(input: { readonly organization: string; readonly account: Account }): Effect.fn.Return<ReadonlyArray<string>, RegistryRequestFailed>;
+  /** The names of the packages an account may publish, in name order. */
+  writablePackagesOf(input: { readonly username: string; readonly account: Account }): Effect.fn.Return<ReadonlyArray<string>, RegistryRequestFailed>;
   organizationExists(input: { readonly organization: string; readonly account: Account }): Effect.fn.Return<boolean, RegistryRequestFailed>;
   /** Ends the account's own token at npm. One npm no longer knows counts as ended. */
   endToken(account: Account): Effect.fn.Return<void, RegistryRequestFailed>;

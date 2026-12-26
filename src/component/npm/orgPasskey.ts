@@ -1,32 +1,25 @@
-import {
-  approveNpmSecurityKey,
-  isPasskeySignerHandle,
-  NPM_RP_ID,
-  type OrgPasskeySignerHandle,
-  type OrgPasskeySignResult,
-} from "../../npmSecurityKey";
+import { Effect, Option } from "effect";
+import { recordSetupStep, signWithOrganizationPasskey } from "jive-abstract-connector";
+import { approveNpmSecurityKey, NPM_RP_ID } from "../../npmSecurityKey";
 import { internal } from "../_generated/api";
 import { env, type ActionCtx } from "../_generated/server";
 
 /**
- * Asks the installing organization server to sign with the organization's npm passkey via its internal Convex
- * function handle (`keys:signPasskeyInternal`), then posts npm's security-key form.
- *
- * The private key stays sealed on the organization server — zero HTTP loopback and zero `CONNECTION_KEY` sealing
- * over HTTP. A missing signer handle, missing passkey, or Cloudflare challenge leaves the write waiting.
+ * Answers npm's security-key page with the organization's passkey. The organization's server signs, for npm's site
+ * only; the private key never leaves it. A missing signer, a missing passkey or a Cloudflare challenge leaves the write
+ * waiting.
  */
 
 export type PasskeyActionCtx = Pick<ActionCtx, "runQuery" | "runMutation" | "runAction">;
 
-export interface SubmitOrgPasskeyOptions {
-  /** Optional explicit Convex function handle to `keys:signPasskeyInternal` (overrides the stored org signer). */
-  readonly signerHandle?: string;
-  /** Optional expected WebAuthn credentialId to require when signing. */
-  readonly credentialId?: string;
-  /** Optional npm connection ID; when provided and npm accepts the assertion, marks this connection verified. */
-  readonly connection?: string;
-  /** Optional fetch override for unit tests. */
-  readonly fetch?: typeof fetch;
+/** npm's setup step in an account's status: the organization's passkey is a security key of the npm account. */
+export const PASSKEY_STEP = "passkey";
+
+export interface SubmitOrgPasskeyInput {
+  readonly organization: string;
+  readonly pageUrl: string;
+  /** The credential the connection names, when it names one. */
+  readonly maybeCredentialId: Option.Option<string>;
 }
 
 export type SubmitOrgPasskeyResult =
@@ -62,84 +55,42 @@ const toArrayBuffer = (bytes: Uint8Array): ArrayBuffer => {
   return copy.buffer;
 };
 
-const extractSignature = (value: unknown): Uint8Array | undefined => {
-  if (value instanceof ArrayBuffer) return new Uint8Array(value);
-  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-  return undefined;
-};
-
-/**
- * Signs npm's security-key ceremony via the org server's internal `keys:signPasskeyInternal` function handle and
- * submits the WebAuthn assertion to npm's page.
- */
-export const submitOrgPasskey = async (
-  ctx: PasskeyActionCtx,
-  organizationId: string,
-  pageUrl: string,
-  options?: SubmitOrgPasskeyOptions,
-): Promise<SubmitOrgPasskeyResult> => {
-  if (organizationId.length === 0 || organizationId.length > 200) {
-    return { submitted: false, reason: "invalid organization" };
-  }
+/** Signs npm's security-key ceremony with the organization's passkey and submits the assertion to npm's page. */
+export const submitOrgPasskey = async (ctx: PasskeyActionCtx, input: SubmitOrgPasskeyInput): Promise<SubmitOrgPasskeyResult> => {
+  const { organization, pageUrl } = input;
   if (!pageMatchesRegistry(pageUrl, env.NPM_REGISTRY_URL)) {
     return { submitted: false, reason: "npm's security-key page does not match the configured registry" };
   }
+  const known = await ctx.runQuery(internal.passkeyReference.forOrganization, { organization });
+  const maybeCredentialId = Option.orElse(input.maybeCredentialId, () => Option.fromNullOr(known));
 
-  let signerHandle: OrgPasskeySignerHandle;
-  let credentialId: string | undefined;
-  if (options?.signerHandle !== undefined) {
-    if (!isPasskeySignerHandle(options.signerHandle)) {
-      return { submitted: false, reason: "invalid passkey signer handle" };
-    }
-    signerHandle = options.signerHandle;
-    credentialId = options.credentialId;
-  } else {
-    const stored = await ctx.runQuery(internal.passkeyReference.signerForOrganization, {
-      organization: organizationId,
-      ...(options?.connection === undefined ? {} : { connection: options.connection }),
-    });
-    if (stored === null || !isPasskeySignerHandle(stored.signerHandle)) {
-      return { submitted: false, reason: "no passkey signer is configured for this organization" };
-    }
-    signerHandle = stored.signerHandle;
-    credentialId = options?.credentialId ?? stored.passkeyId;
-  }
-
-  let signedCredentialId: string | undefined;
+  let maybeSigned = Option.none<string>();
   const result = await approveNpmSecurityKey({
     pageUrl,
-    ...(options?.fetch === undefined ? {} : { fetch: options.fetch }),
     sign: async (signedBytes) => {
-      const signed = (await ctx.runAction(signerHandle, {
-        rpId: NPM_RP_ID,
-        ...(credentialId === undefined ? {} : { credentialId }),
-        signedBytes: toArrayBuffer(signedBytes),
-      })) as Partial<OrgPasskeySignResult> | null | undefined;
-      if (signed === null || signed === undefined || typeof signed !== "object") throw new Error("refused");
-      if (typeof signed.credentialId !== "string" || signed.credentialId.length === 0 || signed.credentialId.length > 200) {
-        throw new Error("refused");
-      }
-      const signature = extractSignature(signed.signature);
-      if (signature === undefined || signature.byteLength !== 64) {
-        throw new Error("refused");
-      }
-      signedCredentialId = signed.credentialId;
-      return { credentialId: signed.credentialId, signature };
+      const { credentialId, signature } = await Effect.runPromise(signWithOrganizationPasskey(ctx, {
+        organization, rpId: NPM_RP_ID, maybeCredentialId, signedBytes: toArrayBuffer(signedBytes),
+      }));
+      maybeSigned = Option.some(credentialId);
+      return { credentialId, signature: new Uint8Array(signature) };
     },
   });
+  if (result.status !== "submitted") return { submitted: false, reason: result.reason };
+  if (Option.isNone(maybeSigned)) return { submitted: false, reason: "the organization's passkey could not answer npm" };
 
-  if (result.status !== "submitted" || signedCredentialId === undefined) {
-    return {
-      submitted: false,
-      reason: result.status === "unavailable" ? result.reason : "the organization's passkey could not answer npm",
-    };
-  }
+  return { submitted: true, credentialId: maybeSigned.value };
+};
 
-  await ctx.runMutation(internal.passkeyReference.recordSuccessfulSign, {
-    organization: organizationId,
-    passkeyId: signedCredentialId,
-    ...(options?.connection === undefined ? {} : { connection: options.connection }),
-  }).catch(() => null);
-
-  return { submitted: true, credentialId: signedCredentialId };
+/**
+ * Keeps what npm's approval of a page the passkey answered proves: which credential npm knows, and that the account's
+ * setup step is done. Call it only once npm's result endpoint says approved, since npm answers a submitted form first.
+ */
+export const passkeyAccepted = async (ctx: PasskeyActionCtx, input: {
+  readonly organization: string;
+  readonly connection: string;
+  readonly credentialId: string;
+}): Promise<void> => {
+  const { organization, connection, credentialId } = input;
+  await ctx.runMutation(internal.passkeyReference.noteAccepted, { organization, passkeyId: credentialId });
+  await Effect.runPromise(recordSetupStep(ctx, { connection, organization, step: PASSKEY_STEP }));
 };

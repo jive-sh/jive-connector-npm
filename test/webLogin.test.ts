@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { Option } from "effect";
 import { beginWebLogin, endWebSession, pollWebLogin } from "../src/component/npm/webLogin";
 
 test("npm's browser login keeps polling information away from the approval link and never follows a redirect", async () => {
@@ -29,12 +30,11 @@ test("npm's browser login keeps polling information away from the approval link 
   const registryUrl = server.url.origin;
   try {
     foreign = true;
-    expect(await beginWebLogin(registryUrl)).toBeNull();
+    expect(await beginWebLogin(registryUrl)).toEqual(Option.none());
     foreign = false;
-    const granted = await beginWebLogin(registryUrl);
-    expect(granted).toMatchObject({ userCode: "", verificationUrlComplete: "https://www.npmjs.com/login?next=fixture" });
-    if (granted === null) throw new Error("expected browser login");
-    expect(granted.verificationUrlComplete).not.toContain("/-/done");
+    const granted = Option.getOrThrow(await beginWebLogin(registryUrl));
+    expect(granted).toMatchObject({ userCode: "", maybeVerificationUrlComplete: Option.some("https://www.npmjs.com/login?next=fixture") });
+    expect(Option.getOrThrow(granted.maybeVerificationUrlComplete)).not.toContain("/-/done");
     expect(await pollWebLogin(JSON.stringify({ poll: "https://wrong.example/-/done", startedAt: Date.now() }), registryUrl)).toEqual({ status: "expired" });
     redirect = true;
     expect(await pollWebLogin(granted.deviceCode, registryUrl)).toEqual({ status: "expired" });

@@ -33,7 +33,8 @@ const modules = {
 
 test("declares npm's browser approval without credential inputs", () => {
   expect(npmIdentity).toEqual({ system: "npm", name: "npm", connectHosts: [],
-    connect: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] },
+    signIn: { _tag: "Offered", declaration: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] } },
+    reach: "account", passkeySites: ["www.npmjs.com"],
   });
 });
 
@@ -398,7 +399,7 @@ describe("packages.create", () => {
     });
   });
 
-  test("automates npm 2FA on placeholder publish and trusted publisher registration via the internal org signer handle", async () => {
+  test("automates npm 2FA on placeholder publish and trusted publisher registration through the organization's signer, which completes the account's setup", async () => {
     const passkeyPair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
     const publicKeySpki = Buffer.from(await crypto.subtle.exportKey("spki", passkeyPair.publicKey)).toString("base64");
     const spkiPem = `-----BEGIN PUBLIC KEY-----\n${publicKeySpki}\n-----END PUBLIC KEY-----\n`;
@@ -494,7 +495,7 @@ describe("packages.create", () => {
 
     const keysModule = {
       signPasskeyInternal: actionGeneric({
-        args: { rpId: v.string(), credentialId: v.optional(v.string()), signedBytes: v.bytes() },
+        args: { key: v.string(), rpId: v.string(), credentialId: v.optional(v.string()), signedBytes: v.bytes() },
         returns: v.object({ credentialId: v.string(), publicKeySpki: v.string(), signature: v.bytes() }),
         handler: async (_ctx, args) => {
           signCalls++;
@@ -528,10 +529,9 @@ describe("packages.create", () => {
       });
 
       const handle = await autoTest.action(action("keys:makeHandle"), {});
-      await autoTest.mutation(mutation("passkeyReference:configureSigner"), {
-        organization: ORGANIZATION,
-        signerHandle: handle,
-      });
+      await autoTest.mutation(mutation("connection:configurePasskeySigner"), { organization: ORGANIZATION, signer: handle, key: "npm-connector-key" });
+      const status = async () => (await autoTest.query(query("connection:forOrganization"), { organization: ORGANIZATION }))[0].status;
+      expect(await status()).toEqual({ _tag: "SetupIncomplete", missing: ["passkey"] });
 
       const result = await autoTest.action(action("packages:create"), {
         connection: connected.connection,
@@ -545,6 +545,7 @@ describe("packages.create", () => {
         "POST /-/package/@acme%2fauto/trust otp-auth-2",
       ]);
       expect(autoPackages.get("@acme/auto")?.trust).toHaveLength(1);
+      expect(await status()).toEqual({ _tag: "Connected" });
     } finally {
       if (prevRegistry === undefined) delete process.env.NPM_REGISTRY_URL;
       else process.env.NPM_REGISTRY_URL = prevRegistry;
@@ -953,96 +954,6 @@ describe("resource types", () => {
     });
     const connections = await t.query(query("connection:forOrganization"), { organization: ORGANIZATION });
     expect(connections.map(({ resources }: { resources: unknown }) => resources)).toEqual([[ORGANIZATIONS, PACKAGES]]);
-  });
-});
-
-describe("passkeyReference setup metadata and verification tracking", () => {
-  test("returns validated npm TFA deep links and tracks signer configuration and per-connection verification", async () => {
-    const firstConn = await connect({ token: ORGANIZATION_TOKEN });
-    const secondConn = await t.run(({ db }) =>
-      db.insert("connections", {
-        organization: ORGANIZATION,
-        system: "npm",
-        account: { id: "other-bot", name: "other-bot" },
-        reach: ["*"],
-        sealed: "unused",
-        keyVersion: 1,
-        expiresAt: null,
-        refreshable: false,
-        refreshLockedUntil: 0,
-        connectedAt: Date.now(),
-      }),
-    );
-
-    expect(await t.query(query("passkeyReference:setupStatus"), { organization: ORGANIZATION, connection: firstConn })).toEqual({
-      status: "ready",
-      connection: firstConn,
-      account: "acme-bot",
-      rpId: "www.npmjs.com",
-      tfaSetupUrl: "https://www.npmjs.com/settings/acme-bot/tfa",
-      instructions: `Click Add Security Key and choose Jive (${ORGANIZATION})`,
-      signerConfigured: false,
-      passkeyId: null,
-      verified: false,
-      verifiedAt: null,
-    });
-
-    await expect(
-      t.mutation(mutation("passkeyReference:configureSigner"), { organization: ORGANIZATION, signerHandle: "https://not-a-handle" }),
-    ).rejects.toThrow("function://");
-
-    await t.mutation(mutation("passkeyReference:configureSigner"), {
-      organization: ORGANIZATION,
-      signerHandle: "function://;keys.js:signPasskeyInternal",
-    });
-
-    const marked = await t.mutation(mutation("passkeyReference:markVerified"), {
-      organization: ORGANIZATION,
-      connection: firstConn,
-      passkeyId: "cred-acme-1",
-    });
-    expect(marked).toMatchObject({
-      status: "verified",
-      connection: firstConn,
-      account: "acme-bot",
-      passkeyId: "cred-acme-1",
-    });
-
-    // Foreign organization is refused and cannot read or verify another organization's connection.
-    expect(await t.mutation(mutation("passkeyReference:markVerified"), {
-      organization: OTHER_ORGANIZATION,
-      connection: firstConn,
-      passkeyId: "cred-acme-1",
-    })).toMatchObject({ status: "refused" });
-    expect(await t.query(query("passkeyReference:setupStatus"), { organization: OTHER_ORGANIZATION, connection: firstConn })).toEqual({
-      status: "missing",
-    });
-
-    const statuses = await t.query(query("passkeyReference:setupStatuses"), { organization: ORGANIZATION });
-    expect(statuses).toHaveLength(2);
-    expect(statuses.find((s: { connection: string }) => s.connection === firstConn)).toMatchObject({
-      account: "acme-bot",
-      tfaSetupUrl: "https://www.npmjs.com/settings/acme-bot/tfa",
-      signerConfigured: true,
-      passkeyId: "cred-acme-1",
-      verified: true,
-    });
-    expect(statuses.find((s: { connection: string }) => s.connection === secondConn)).toMatchObject({
-      account: "other-bot",
-      tfaSetupUrl: "https://www.npmjs.com/settings/other-bot/tfa",
-      signerConfigured: true,
-      verified: false,
-      verifiedAt: null,
-    });
-
-    // Clearing the signer handle keeps verification state intact.
-    await t.mutation(mutation("passkeyReference:configureSigner"), { organization: ORGANIZATION, signerHandle: null });
-    expect(await t.query(query("passkeyReference:setupStatus"), { organization: ORGANIZATION, connection: firstConn })).toMatchObject({
-      status: "ready",
-      signerConfigured: false,
-      verified: true,
-      passkeyId: "cred-acme-1",
-    });
   });
 });
 

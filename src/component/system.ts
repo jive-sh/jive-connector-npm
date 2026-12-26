@@ -1,10 +1,11 @@
-import { submitOrgPasskey } from "./npm/orgPasskey";
+import { PASSKEY_STEP, passkeyAccepted, submitOrgPasskey, type SubmitOrgPasskeyResult } from "./npm/orgPasskey";
 import { endWebSession, pollWebApproval, webApproval } from "./npm/webLogin";
 import { Effect, Option, pipe } from "effect";
-import type { ConnectorSystem, SystemCall, SystemFailure } from "jive-abstract-connector";
+import { signInExpired, type ConnectorSystem, type SetupStep, type SystemCall, type SystemCtx, type SystemError, type SystemFailure } from "jive-abstract-connector";
 import type { packageRegistry } from "jive-resource-provider-package-registry";
 import { npmBlob, parseNpmBlob } from "../blob";
 import { npmIdentity } from "../identity";
+import { NPM_RP_ID, npmPasskeySetupInstructions, npmTfaSetupUrl } from "../npmSecurityKey";
 import { PIPELINE_WORKFLOW_FILE } from "../oidc";
 import { internal } from "./_generated/api";
 import { env } from "./_generated/server";
@@ -42,19 +43,18 @@ const CLAIM_MS = 5 * 60 * 1000;
 const RETRY_AFTER_SECONDS = 10;
 /** npm makes an organization only in its own web pages. */
 const CREATE_ORGANIZATION_URL = "https://www.npmjs.com/org/create";
-/** The site whose passkey the organization keychain holds for npm. */
-const NPM_RP_ID = "www.npmjs.com";
 
-const failure = (message: string): SystemFailure => ({ _tag: "SystemFailure", message });
+const failure = (message: string): SystemFailure => ({ _tag: "SystemFailure", message, maybeCode: Option.none() });
 
 
-/** Runs a program against the configured registry, its failures as a system's. */
-const onNpm = <A, E extends { readonly message: string }>(program: Effect.Effect<A, E, NpmRegistry>): Effect.Effect<A, SystemFailure> =>
-  pipe(
-    program,
-    Effect.provide(npmRegistryLayer(env.NPM_REGISTRY_URL ?? NPM_REGISTRY_URL)),
-    Effect.mapError((error) => failure(error.message)),
-  );
+/** Runs a program against the configured registry. */
+const onRegistry = <A, E>(program: Effect.Effect<A, E, NpmRegistry>): Effect.Effect<A, E> =>
+  Effect.provide(program, npmRegistryLayer(env.NPM_REGISTRY_URL ?? NPM_REGISTRY_URL));
+
+/** Runs a connection's program against the registry, its failures as a system's: npm refusing the token is an expired sign-in. */
+const onNpm = <A, E extends { readonly message: string }>(program: Effect.Effect<A, E, NpmRegistry>): Effect.Effect<A, SystemError> =>
+  Effect.mapError(onRegistry(program), (error) =>
+    error instanceof RegistryRequestFailed && error.signInExpired === true ? signInExpired : failure(error.message));
 
 /** Runs a component's own function from Effect. */
 const run = <A>(call: () => Promise<A>): Effect.Effect<A, SystemFailure> =>
@@ -75,23 +75,62 @@ type PasskeyApproval = {
   readonly reason: string;
   readonly url: string;
   readonly rpId: string;
-  readonly passkeyId?: string;
+  readonly maybePasskeyId: Option.Option<string>;
 };
 
-const passkeyApproval = (operation: string, pageUrl: string, passkeyId: string | undefined): PasskeyApproval => ({
+const passkeyApproval = (operation: string, pageUrl: string, maybePasskeyId: Option.Option<string>): PasskeyApproval => ({
   status: "passkeyApproval",
   reason: `npm asks for its security key to ${operation}`,
   url: pageUrl,
   rpId: NPM_RP_ID,
-  ...(passkeyId === undefined ? {} : { passkeyId }),
+  maybePasskeyId,
 });
 
 /** The reference on the credential, or the one the installing app noted for the organization. */
-const passkeyIdOf = (call: ResourceCall): Effect.Effect<string | undefined, SystemFailure> =>
+const passkeyIdOf = (call: ResourceCall): Effect.Effect<Option.Option<string>, SystemFailure> =>
   Effect.gen(function* () {
-    if (call.token.passkeyId !== undefined) return call.token.passkeyId;
-    return (yield* run(() => call.ctx.runQuery(internal.passkeyReference.forOrganization, { organization: call.caller.organization }))) ?? undefined;
+    if (call.token.passkeyId !== undefined) return Option.some(call.token.passkeyId);
+    return Option.fromNullOr(yield* run(() => call.ctx.runQuery(internal.passkeyReference.forOrganization, { organization: call.caller.organization })));
   });
+
+/** Answers one of npm's security-key pages with the organization's passkey, or says why it couldn't. */
+const answerPage = (ctx: SystemCtx, { organization, pageUrl, token }: { readonly organization: string; readonly pageUrl: string; readonly token: NpmToken }): Effect.Effect<SubmitOrgPasskeyResult> =>
+  Effect.orElseSucceed(
+    run(() => submitOrgPasskey(ctx, { organization, pageUrl, maybeCredentialId: Option.fromUndefinedOr(token.passkeyId) })),
+    () => ({ submitted: false, reason: "the organization's passkey could not answer npm" }),
+  );
+
+/**
+ * npm's own proof that the organization's passkey is a security key of the account. npm puts its security-key page in
+ * front of a package's trusted publishers (https://github.com/npm/cli/blob/latest/lib/commands/trust/list.js reads them
+ * through its second-factor prompt). The passkey answers that page as it would before a real write, and only npm's
+ * "approved" passes. Nothing is changed: the one-time result npm gives is never used.
+ */
+const provePasskey = ({ ctx, token, connection, organization, account }: Parameters<SetupStep<NpmToken>["prove"]>[0]) => Effect.gen(function* () {
+  const npm = yield* NpmRegistry;
+  const [packageName] = yield* npm.writablePackagesOf({ username: account.name, account: token });
+  if (packageName === undefined) {
+    return yield* Effect.fail(failure(`${account.name} has no npm package yet, and npm asks for a security key only on one. The key is checked when Jive creates the first`));
+  }
+  const page = yield* npm.askForSecurityKey({ packageName, account: token });
+  if (page.status !== "secondFactorRequired") return yield* Effect.fail(failure("npm didn't ask for a security key, so it can't show whether this one was added. Try again in a few minutes"));
+  const accepted = webApproval(page.pageUrl, page.resultUrl, env.NPM_REGISTRY_URL ?? NPM_REGISTRY_URL);
+  if (accepted === null) return yield* Effect.fail(failure("npm returned an approval page this connector doesn't answer"));
+  const signed = yield* answerPage(ctx, { organization, pageUrl: accepted.page, token });
+  if (!signed.submitted) return yield* Effect.fail(failure(`npm didn't accept the key: ${signed.reason}`));
+  const polled = yield* run(() => pollWebApproval(accepted.poll, env.NPM_REGISTRY_URL));
+  if (polled.status !== "approved") return yield* Effect.fail(failure("npm hasn't confirmed the key"));
+  yield* run(() => passkeyAccepted(ctx, { organization, connection, credentialId: signed.credentialId }));
+});
+
+/** The person adds the organization's passkey as a security key of the npm account, on npm's own two-factor page. */
+const passkeyStep: SetupStep<NpmToken> = {
+  _tag: "OrganizationPasskey",
+  step: PASSKEY_STEP,
+  rpId: NPM_RP_ID,
+  guide: ({ organization, account }) => ({ instructions: npmPasskeySetupInstructions(organization), maybeUrl: Option.fromNullOr(npmTfaSetupUrl(account.name)) }),
+  prove: (input) => onNpm(provePasskey(input)),
+};
 
 /**
  * Asks the installing deployment to sign npm's page with the organization's passkey, then reads the one-time result.
@@ -113,18 +152,12 @@ const withSecurityKey = <A>(
     const approval = yield* approveWithPasskey(call, packageName, operation, write, page);
     const accepted = webApproval(page.pageUrl, page.resultUrl, env.NPM_REGISTRY_URL ?? NPM_REGISTRY_URL);
     if (accepted === null) return approval;
-    const signed = yield* run(async () => {
-      try {
-        return await submitOrgPasskey(call.ctx, call.caller.organization, accepted.page, {
-          ...(call.token.passkeyId === undefined ? {} : { credentialId: call.token.passkeyId }),
-        });
-      } catch {
-        return { submitted: false as const, reason: "the organization's passkey could not answer npm" };
-      }
-    });
+    const { organization } = call.caller;
+    const signed = yield* answerPage(call.ctx, { organization, pageUrl: accepted.page, token: call.token });
     if (!signed.submitted) return approval;
     const polled = yield* run(() => pollWebApproval(accepted.poll, env.NPM_REGISTRY_URL));
     if (polled.status !== "approved") return approval;
+    yield* run(() => passkeyAccepted(call.ctx, { organization, connection: call.connection, credentialId: signed.credentialId }));
     yield* run(() => call.ctx.runMutation(internal.resource.forgetPasskeyApproval, { packageName }));
     const retried = yield* again(polled.otp);
     if (retried.status === "secondFactorRequired") return yield* approveWithPasskey(call, packageName, operation, write, retried);
@@ -139,8 +172,8 @@ const approveWithPasskey = (
   page: { readonly pageUrl: string; readonly resultUrl: string },
 ): Effect.Effect<PasskeyApproval, SystemFailure> =>
   Effect.gen(function* () {
-    const passkeyId = yield* passkeyIdOf(call);
-    const approval = passkeyApproval(operation, page.pageUrl, passkeyId);
+    const maybePasskeyId = yield* passkeyIdOf(call);
+    const approval = passkeyApproval(operation, page.pageUrl, maybePasskeyId);
     const accepted = webApproval(page.pageUrl, page.resultUrl, env.NPM_REGISTRY_URL ?? NPM_REGISTRY_URL);
     if (accepted !== null) {
       yield* run(() => call.ctx.runMutation(internal.resource.rememberPasskeyApproval, {
@@ -150,7 +183,7 @@ const approveWithPasskey = (
         reason: approval.reason,
         rpId: NPM_RP_ID,
         write,
-        ...(passkeyId === undefined ? {} : { passkeyId }),
+        ...Option.match(maybePasskeyId, { onNone: () => ({}), onSome: (passkeyId) => ({ passkeyId }) }),
       }));
     }
     return approval;
@@ -173,13 +206,13 @@ const resumePasskey = (
       catch: () => failure("npm's approval could not be read"),
     });
     if (polled.status === "pending") {
-      const passkeyId = pending.passkeyId ?? (yield* passkeyIdOf(call));
+      const maybePasskeyId = pending.passkeyId === undefined ? yield* passkeyIdOf(call) : Option.some(pending.passkeyId);
       return { waiting: {
         status: "passkeyApproval",
         reason: pending.reason,
         url: pending.pageUrl,
         rpId: pending.rpId,
-        ...(passkeyId === undefined ? {} : { passkeyId }),
+        maybePasskeyId,
       } };
     }
     yield* run(() => call.ctx.runMutation(internal.resource.forgetPasskeyApproval, { packageName }));
@@ -312,7 +345,7 @@ const provisionOwned = (call: ResourceCall, input: {
 }) =>
   Effect.gen(function* () {
     const { ctx, caller, token } = call;
-    if (call.immutableIds !== null) return pinnedName();
+    if (Option.isSome(call.maybeImmutableIds)) return pinnedName();
     const maybeRepository = repositoryOf(caller.holder);
     if (Option.isNone(maybeRepository)) return refused("only a code repository's deploy job or its owner provisions a package");
     const codeRepositoryId = maybeRepository.value;
@@ -411,29 +444,31 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
       if (account.token.trim() === "") return yield* Effect.fail({ message: "the npm token is empty" });
       const username = yield* npm.username({ token: account.token });
       return {
-        credential: { blob: npmBlob(account), expiresAt: account.sessionExpiresAt ?? null, refreshable: false },
+        credential: { blob: npmBlob(account), maybeExpiresAt: Option.fromUndefinedOr(account.sessionExpiresAt), refreshable: false },
         account: { id: username, name: username },
         covers: account.sessionExpiresAt === undefined ? [] : EVERY_RESOURCE_TYPE,
       };
-    })), Effect.mapError(() => ({ ...failure("npm could not verify the account"), code: "npmAccount" }))),
+    })), Effect.mapError(() => ({ ...failure("npm could not verify the account"), maybeCode: Option.some("npmAccount") }))),
 
   credentialFor,
+
+  setupSteps: [passkeyStep],
 
   legacyResources: EVERY_RESOURCE_TYPE,
 
   /** Ends only a token Jive made for this connection: a token the organization's pipelines also use must outlive it. */
   end: ({ token }) => {
     if (!token.endable) return Effect.void;
-    if (token.sessionExpiresAt === undefined) return onNpm(Effect.gen(function* () { yield* (yield* NpmRegistry).endToken(token); }));
+    if (token.sessionExpiresAt === undefined) return Effect.mapError(onRegistry(Effect.gen(function* () { yield* (yield* NpmRegistry).endToken(token); })), ({ message }) => failure(message));
     return Effect.flatMap(run(() => endWebSession(token.token, env.NPM_REGISTRY_URL)), (ended) => ended ? Effect.void : Effect.fail(failure("npm could not end the browser session")));
   },
 
   // npm issues nothing that can be renewed without a person, so no connection of npm says it is refreshable.
-  refresh: () => Effect.fail({ ...failure("an npm connection can't be renewed; connect npm again"), code: "notRefreshable" }),
+  refresh: () => Effect.fail({ ...failure("an npm connection can't be renewed; connect npm again"), maybeCode: Option.some("notRefreshable") }),
 
-  issue: ({ token: _token, ctx, caller, grant, job, immutableIds }) =>
+  issue: ({ token: _token, ctx, caller, grant, job, maybeImmutableIds }) =>
     Effect.gen(function* () {
-      if (immutableIds !== null) return pinnedName();
+      if (Option.isSome(maybeImmutableIds)) return pinnedName();
       if (grant.resourceType !== "package" || grant.permission !== "publish") return refused("npm issues a token for publishing a package, and nothing else");
       if (job.step !== "deploy") return refused("only a deploy job gets a token to publish with");
       if (job.environment === null) return refused("the job names no GitHub Actions environment");
@@ -459,7 +494,7 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
         return yield* (yield* NpmRegistry).exchangeIdToken({ packageName, idToken });
       }));
       return exchanged.status === "exchanged"
-        ? { status: "issued" as const, variables: { NPM_TOKEN: exchanged.token }, expiresAt: exchanged.expiresAt }
+        ? { status: "issued" as const, variables: { NPM_TOKEN: exchanged.token }, maybeExpiresAt: Option.some(exchanged.expiresAt) }
         : { status: "unavailable" as const, reason: `npm has no publisher of ${packageName} that trusts this job (it answered ${exchanged.httpStatus})` };
     }),
 
@@ -467,8 +502,8 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
     /** An npm organization. npm makes one only on its web pages, and has no API to list a person's. */
     organization: {
       create: () => Effect.succeed({ status: "personNeeded" as const, reason: "npm makes an organization only on its own page", url: CREATE_ORGANIZATION_URL }),
-      get: ({ id, token, immutableIds }) => onNpm(Effect.gen(function* () {
-        if (immutableIds !== null) return { status: "missing" as const };
+      get: ({ id, token, maybeImmutableIds }) => onNpm(Effect.gen(function* () {
+        if (Option.isSome(maybeImmutableIds)) return { status: "missing" as const };
         const npm = yield* NpmRegistry;
         if (!isOrganizationName(id)) return { status: "missing" as const };
         return (yield* npm.organizationExists({ organization: id, account: token }))
@@ -476,13 +511,13 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
           : { status: "missing" as const };
       })),
       list: () => Effect.fail(failure("npm has no way to list the organizations of an account")),
-      update: ({ id, immutableIds }) => Effect.succeed(immutableIds !== null ? pinnedName() : { status: "ready" as const, resource: { id, name: id } }),
-      remove: ({ id, immutableIds }) => Effect.succeed(immutableIds !== null ? pinnedName() : { status: "personNeeded" as const, reason: "npm deletes an organization only on its own page", url: `https://www.npmjs.com/settings/${encodeURIComponent(id)}/members` }),
+      update: ({ id, maybeImmutableIds }) => Effect.succeed(Option.isSome(maybeImmutableIds) ? pinnedName() : { status: "ready" as const, resource: { id, name: id } }),
+      remove: ({ id, maybeImmutableIds }) => Effect.succeed(Option.isSome(maybeImmutableIds) ? pinnedName() : { status: "personNeeded" as const, reason: "npm deletes an organization only on its own page", url: `https://www.npmjs.com/settings/${encodeURIComponent(id)}/members` }),
     },
     package: {
       create: (input) => provisionOwned(input, { packageName: input.spec.name, access: input.spec.access, publishers: input.spec.publishers }),
-      get: ({ id, token, caller, ctx, immutableIds }) => Effect.gen(function* () {
-        if (immutableIds !== null) return { status: "missing" as const };
+      get: ({ id, token, caller, ctx, maybeImmutableIds }) => Effect.gen(function* () {
+        if (Option.isSome(maybeImmutableIds)) return { status: "missing" as const };
         if (!isPackageName(id)) return { status: "missing" as const };
         const owner = yield* run(() => ctx.runQuery(internal.resource.packageOwner, { packageName: id }));
         const maybeRepository = repositoryOf(caller.holder);
@@ -509,7 +544,7 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
       })),
       update: (input) => Effect.gen(function* () {
         const { id, changes, ctx, caller, token } = input;
-        if (input.immutableIds !== null) return pinnedName();
+        if (Option.isSome(input.maybeImmutableIds)) return pinnedName();
         if (!isPackageName(id)) return notAName(id);
         const record = yield* run(() => ctx.runQuery(internal.resource.packageRecord, { packageName: id }));
         const maybeRepository = repositoryOf(caller.holder);
@@ -536,8 +571,8 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
       }),
       // Unpublishes every version. npm's policy decides whether the package can go, and a refusal is never retried here.
       remove: (call) => Effect.gen(function* () {
-        const { id, ctx, caller, token, immutableIds } = call;
-        if (immutableIds !== null) return pinnedName();
+        const { id, ctx, caller, token, maybeImmutableIds } = call;
+        if (Option.isSome(maybeImmutableIds)) return pinnedName();
         if (!isPackageName(id)) return notAName(id);
         const owner = yield* run(() => ctx.runQuery(internal.resource.packageOwner, { packageName: id }));
         const maybeRepository = repositoryOf(caller.holder);

@@ -3,6 +3,8 @@ import { verify as verifySignature } from "node:crypto";
 import { convexTest } from "convex-test";
 import { actionGeneric, createFunctionHandle, makeFunctionReference } from "convex/server";
 import { v } from "convex/values";
+import { Option } from "effect";
+import * as connection from "../src/component/connection";
 import { submitOrgPasskey } from "../src/component/npm/orgPasskey";
 import * as passkeyReference from "../src/component/passkeyReference";
 import schema from "../src/component/schema";
@@ -10,7 +12,6 @@ import {
   approveNpmSecurityKey,
   fromBase64Url,
   isNpmAccountName,
-  isPasskeySignerHandle,
   NPM_RP_ID,
   npmPasskeySetup,
   npmPasskeySetupInstructions,
@@ -122,12 +123,12 @@ test("posts npm's webauthn form and does not post when the page is a challenge o
   }
 });
 
-test("submitOrgPasskey signs directly through an internal Convex function handle with zero HTTP loopback and refuses when absent or failing", async () => {
+test("submitOrgPasskey signs through the organization's signer, and refuses when it is absent or failing", async () => {
   const keyPair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
   const publicKeySpki = Buffer.from(await crypto.subtle.exportKey("spki", keyPair.publicKey)).toString("base64");
   const spkiPem = toSpkiPem(publicKeySpki);
   let passkeyInstalled = true;
-  let sawSignArgs: { rpId: string; credentialId?: string; byteLength: number } | undefined;
+  let sawSignArgs: { key: string; rpId: string; credentialId?: string; byteLength: number } | undefined;
   let pageGets = 0;
   let posts = 0;
   let verifiedSignature = false;
@@ -164,10 +165,10 @@ test("submitOrgPasskey signs directly through an internal Convex function handle
 
   const keysModule = {
     signPasskeyInternal: actionGeneric({
-      args: { rpId: v.string(), credentialId: v.optional(v.string()), signedBytes: v.bytes() },
+      args: { key: v.string(), rpId: v.string(), credentialId: v.optional(v.string()), signedBytes: v.bytes() },
       returns: v.object({ credentialId: v.string(), publicKeySpki: v.string(), signature: v.bytes() }),
       handler: async (_ctx, args) => {
-        sawSignArgs = { rpId: args.rpId, credentialId: args.credentialId, byteLength: args.signedBytes.byteLength };
+        sawSignArgs = { key: args.key, rpId: args.rpId, credentialId: args.credentialId, byteLength: args.signedBytes.byteLength };
         if (!passkeyInstalled) throw new Error("No passkey credential matches that relying party for this organization.");
         if (args.rpId !== NPM_RP_ID) throw new Error("unexpected rpId");
         const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, keyPair.privateKey, args.signedBytes);
@@ -185,19 +186,14 @@ test("submitOrgPasskey signs directly through an internal Convex function handle
       args: {
         organization: v.string(),
         pageUrl: v.string(),
-        signerHandle: v.optional(v.string()),
-        credentialId: v.optional(v.string()),
       },
-      handler: async (ctx, args) =>
-        await submitOrgPasskey(ctx, args.organization, args.pageUrl, {
-          ...(args.signerHandle === undefined ? {} : { signerHandle: args.signerHandle }),
-          ...(args.credentialId === undefined ? {} : { credentialId: args.credentialId }),
-        }),
+      handler: async (ctx, args) => await submitOrgPasskey(ctx, { ...args, maybeCredentialId: Option.none() }),
     }),
   };
 
   const t = convexTest(schema, {
     "/convex/_generated/api.js": async () => ({}),
+    "/convex/connection.ts": async () => connection,
     "/convex/passkeyReference.ts": async () => passkeyReference,
     "/convex/keys.ts": async () => keysModule,
     "/convex/harness.ts": async () => harnessModule,
@@ -208,46 +204,29 @@ test("submitOrgPasskey signs directly through an internal Convex function handle
     process.env.NPM_REGISTRY_URL = pageServer.url.origin;
     const pageUrl = `${pageServer.url.origin}/auth/cli/1`;
 
-    // Refuses with zero network requests when no signer handle is configured.
+    // Posts nothing to npm when the organization's server gave no signer.
     const noHandle = await t.action(makeFunctionReference<"action">("harness:runSubmit"), {
       organization: "org-1",
       pageUrl,
     });
-    expect(noHandle).toEqual({ submitted: false, reason: "no passkey signer is configured for this organization" });
-    expect(pageGets).toBe(0);
+    expect(noHandle).toEqual({ submitted: false, reason: "the organization's passkey could not answer npm" });
     expect(posts).toBe(0);
-
-    // Refuses malformed non-handle strings before any network call.
-    const badHandle = await t.action(makeFunctionReference<"action">("harness:runSubmit"), {
-      organization: "org-1",
-      pageUrl,
-      signerHandle: "https://evil.example/org-passkey/npm",
-    });
-    expect(badHandle).toEqual({ submitted: false, reason: "invalid passkey signer handle" });
-    expect(pageGets).toBe(0);
 
     // Wire the internal org-server signer handle and verify direct in-process ECDSA signing.
     const handle = await t.action(makeFunctionReference<"action">("harness:makeHandle"), {});
-    expect(isPasskeySignerHandle(handle)).toBe(true);
-    await t.mutation(makeFunctionReference<"mutation">("passkeyReference:configureSigner"), {
-      organization: "org-1",
-      signerHandle: handle,
-    });
+    await t.mutation(makeFunctionReference<"mutation">("connection:configurePasskeySigner"), { organization: "org-1", signer: handle, key: "npm-connector-key" });
 
     const ok = await t.action(makeFunctionReference<"action">("harness:runSubmit"), {
       organization: "org-1",
       pageUrl,
     });
     expect(ok).toEqual({ submitted: true, credentialId: "cred-1" });
-    expect(sawSignArgs).toEqual({ rpId: NPM_RP_ID, credentialId: undefined, byteLength: 69 });
+    expect(sawSignArgs).toEqual({ key: "npm-connector-key", rpId: NPM_RP_ID, credentialId: undefined, byteLength: 69 });
     expect(posts).toBe(1);
     expect(verifiedSignature).toBe(true);
 
-    // Successful sign automatically records passkeyId on passkeyReferences.
-    const noted = await t.run(({ db }) =>
-      db.query("passkeyReferences").withIndex("by_organization", (q) => q.eq("organization", "org-1")).unique(),
-    );
-    expect(noted).toMatchObject({ organization: "org-1", passkeyId: "cred-1", signerHandle: handle });
+    // Submitting npm's form proves nothing yet: npm's result endpoint does.
+    expect(await t.run(({ db }) => db.query("passkeyReferences").collect())).toEqual([]);
 
     // Refuses cleanly when the org server has no passkey registered for npm.
     passkeyInstalled = false;
@@ -286,7 +265,7 @@ test("submitOrgPasskey signs directly through an internal Convex function handle
   }
 });
 
-test("derives and validates npm TFA setup deep links, onboarding instructions, and signer handles", () => {
+test("derives and validates npm TFA setup deep links and onboarding instructions", () => {
   expect(isNpmAccountName("acme-bot")).toBe(true);
   expect(isNpmAccountName("Alex_1.2-test")).toBe(true);
   expect(isNpmAccountName("a")).toBe(true);
@@ -309,11 +288,6 @@ test("derives and validates npm TFA setup deep links, onboarding instructions, a
     expect(npmPasskeySetup({ account: "acme-bot", organization: invalidOrg })).toBeNull();
   }
 
-  expect(isPasskeySignerHandle("function://;keys.js:signPasskeyInternal")).toBe(true);
-  expect(isPasskeySignerHandle("function://")).toBe(false);
-  expect(isPasskeySignerHandle("https://example.com/org-passkey/npm")).toBe(false);
-  expect(isPasskeySignerHandle("function://bad handle")).toBe(false);
-  expect(isPasskeySignerHandle(`function://${"a".repeat(2040)}`)).toBe(false);
 });
 
 test("rawEcdsaToDer handles high-bit padding, leading-zero stripping, invalid lengths, and verifies with Node DER crypto", async () => {

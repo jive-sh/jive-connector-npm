@@ -1,9 +1,6 @@
-import type { FunctionHandle } from "convex/server";
-
 /**
  * npm's own security-key page (`auth/webauthn-login` in the www.npmjs.com client) posts this assertion. The connector
- * builds it and asks the installing organization server to sign via an internal Convex function handle
- * (`keys:signPasskeyInternal`). It never holds the organization's private key and never makes an HTTP loopback call.
+ * builds it and asks the installing organization server to sign it. It never holds the organization's private key.
  *
  * The page's script reads `window.__context__` (`headerName`, `hash`, `context`). "Use security key" calls
  * `navigator.credentials.get` and `submit`s JSON, `content-type: application/json`, with `x-requested-with`,
@@ -13,32 +10,7 @@ import type { FunctionHandle } from "convex/server";
 
 export const NPM_RP_ID = "www.npmjs.com";
 
-const FUNCTION_HANDLE_PREFIX = "function://";
 const PAGE_BYTES = 2_000_000;
-
-/** Arguments expected by `jive-abstract-organization`'s internal `keys:signPasskeyInternal` action. */
-export type OrgPasskeySignArgs = {
-  readonly rpId: string;
-  readonly credentialId?: string;
-  readonly signedBytes: ArrayBuffer;
-};
-
-/** Result returned by `jive-abstract-organization`'s internal `keys:signPasskeyInternal` action (64-byte raw ECDSA `r||s`). */
-export type OrgPasskeySignResult = {
-  readonly credentialId: string;
-  readonly publicKeySpki: string;
-  readonly signature: ArrayBuffer;
-};
-
-/** Convex function handle pointing to the organization server's internal `keys:signPasskeyInternal` action. */
-export type OrgPasskeySignerHandle = FunctionHandle<"action", OrgPasskeySignArgs, OrgPasskeySignResult>;
-
-/** Whether `value` is a syntactically valid Convex function handle string (`function://...`). */
-export const isPasskeySignerHandle = (value: string): value is OrgPasskeySignerHandle =>
-  value.startsWith(FUNCTION_HANDLE_PREFIX) &&
-  value.length > FUNCTION_HANDLE_PREFIX.length &&
-  value.length <= 2048 &&
-  !/[\s\r\n]/.test(value);
 
 /**
  * Whether `account` is a valid npm username for constructing npm's TFA settings URL.
@@ -152,7 +124,7 @@ const encodeDerInteger = (bytes: Uint8Array): Uint8Array => {
 
 /**
  * Converts a 64-byte raw IEEE P1363 P-256 ECDSA signature (`r || s`, as returned by WebCrypto `crypto.subtle.sign`
- * and `keys:signPasskeyInternal`) into canonical ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }` per W3C WebAuthn §6.5.1.
+ * and the organization's server) into canonical ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }` per W3C WebAuthn §6.5.1.
  */
 export const rawEcdsaToDer = (raw: Uint8Array): Uint8Array => {
   if (raw.byteLength !== 64) {
