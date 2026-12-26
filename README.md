@@ -46,10 +46,29 @@ The installing app verifies the caller’s organization and role. An owner conne
 
 ### Register the organization passkey (v1 connect flow)
 
-After npm login completes, the organization registers its Jive passkey on npm's 2FA settings page using Jive's native OS Passkey Provider (no browser extension). The connector provides pure helpers (`npmTfaSetupUrl`, `npmPasskeySetup`, `npmPasskeySetupInstructions`) and component functions on `passkeyReference`:
+Organization passkeys (P-256) and SSH keys (Ed25519) live on each organization's own Convex server
+(`jive-abstract-organization@0.33.0`, `keys:*`), sealed under `CONNECTION_KEY`. Central-server organization passkey
+APIs (`signingPasskey`, `accountKeys.orgKeychain`, and `POST /org-passkey/npm`) are retired
+([jive-sh/server#7](https://github.com/jive-sh/server/pull/7)).
+
+For v1 passkey registration, Jive dropped browser extension page-flow automation
+([jive-sh/jive-abstract-connector#3](https://github.com/jive-sh/jive-abstract-connector/issues/3),
+[jive-sh/extension#1](https://github.com/jive-sh/extension/issues/1)) and embedded WebViews, and retired the manual
+"Approve on npm" / 5-minute 2FA skip UI ([jive-sh/app#13](https://github.com/jive-sh/app/pull/13)). After npm login
+completes, the organization registers its Jive passkey on npm's 2FA settings page using a validated deep link, concise
+setup instructions, and the Jive app acting as a native OS Passkey Provider (Android 14+ `CredentialProviderService`,
+iOS 17+ and macOS 14+ `ASCredentialProviderViewController`). On native devices, the Jive app (`0.11.0+`) checks live OS
+passkey provider state (`CredentialManager.isEnabledCredentialProviderService` / `ASCredentialIdentityStore`), gates
+the npm 2FA deep link behind a blocking Step 1 Settings button, and reports `passkeyProviderEnabled` on native sessions
+to `@jive-sh/server` so desktop and mobile web (`jive.sh`) reactively detect whether at least one user device has Jive
+enabled (enabling same-device or cross-device WebAuthn QR passkey registration without localhost probes or Universal
+Link hacks).
+
+The connector provides pure helpers (`npmTfaSetupUrl`, `npmPasskeySetup`, `npmPasskeySetupInstructions`) and component
+functions on `passkeyReference`:
 
 - `passkeyReference.setupStatus({ organization, connection })` and `passkeyReference.setupStatuses({ organization })` return the validated npm TFA setup URL (`https://www.npmjs.com/settings/<account>/tfa`), onboarding instructions (`"Click Add Security Key and choose Jive (<org>)"`), whether the internal org signer handle is wired (`signerConfigured`), the stored `passkeyId`, and whether this npm connection's passkey has been verified (`verified`, `verifiedAt`).
-- `passkeyReference.markVerified({ organization, connection, passkeyId })` records that the organization passkey (`credentialId`) is registered on that npm connection while preserving the configured signer handle.
+- `passkeyReference.markVerified({ organization, connection, passkeyId })` records that the organization passkey (`credentialId`) is registered on that npm connection while preserving the configured signer handle. On organization servers, `connectors:markPasskeyVerified` currently verifies that the organization server holds a passkey for `www.npmjs.com` before calling `markVerified`; tightening verification to confirm the organization's exact `credentialId` live on npm (along with live Cloudflare challenge verification) is tracked in [jive-sh/jive-connector-npm#5](https://github.com/jive-sh/jive-connector-npm/issues/5).
 - `passkeyReference.configureSigner({ organization, signerHandle, passkeyId? })` registers (or clears with `null`) the Convex `FunctionHandle<"action">` pointing to the installing organization server's internal `keys:signPasskeyInternal` action (created with `createFunctionHandle(internal.keys.signPasskeyInternal)`).
 
 Use `connection.allow` to assign grants to a verified holder such as `repository:<id>`. A grant names a resource type, resource instance, and permission. Creation and reads use the `package` grant with `publish` permission. Updates and removal use `administer`. npm exposes no immutable resource ID, so a grant requiring one fails closed.
@@ -134,7 +153,7 @@ An organization server built on `jive-abstract-organization`'s `installConnector
 ```diff
  // package.json
 -"jive-connector-package-registry-npm": "0.8.1",
-+"jive-connector-npm": "0.2.1",
++"jive-connector-npm": "0.3.0",
 
  // convex.config.ts: the components key, the mount name, stays packageRegistryNpm
 -import npm from "jive-connector-package-registry-npm/convex.config.js"
@@ -147,7 +166,11 @@ An organization server built on `jive-abstract-organization`'s `installConnector
 +  { mount: "packageRegistryNpm", identity: npmIdentity, requestedResources: true },
 ```
 
-A server that connects npm with a token it was given keeps `jive-connector-package-registry-npm`, because this package refuses such tokens. That includes `@jive-sh/server`, whose CLI stores a pasted npm token, and any organization that connects npm from a pipeline variable (`jive.organization.connect`).
+All 14 legacy pre-rename `jive-connector-<kind>-<vendor>` and `jive-abstract-connector-<kind>` packages (including
+`jive-connector-package-registry-npm`) have zero active code dependents across Jive repositories, including
+`@jive-sh/server`, and 3 legacy GitHub repositories have been deleted; npm unpublish is tracked in
+[jive-sh/jive-abstract-connector#1](https://github.com/jive-sh/jive-abstract-connector/issues/1). `jive-connector-npm`
+refuses pasted granular tokens and requires npm browser device sign-in (`deviceSignIn.start` / `deviceSignIn.poll`).
 
 ## Verify locally
 
