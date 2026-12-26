@@ -46,12 +46,13 @@ const registeredPublisher = v.object({ environment: v.string(), registeredAt: v.
 /**
  * What the component keeps about each package it provisioned: which code repository it is bound to, when each
  * environment's publisher was registered, and the claim that lets one provisioning of a package run at a time. A
- * provisioning against npm runs in `packages.create` (`system.ts`), which calls these.
+ * provisioning against npm runs in `packages.setup` (`system.ts`), which calls these.
  */
 
 /**
- * The packages this component holds for these code repositories: those `packages.create` made ready for them, not
- * everything the npm account maintains. Reads only what is recorded here, so it asks npm nothing and takes no account.
+ * The packages this component holds for these code repositories: those `packages.setup` (or `trustSetup`) made ready
+ * for them, not everything the npm account maintains. Reads only what is recorded here, so it asks npm nothing and
+ * takes no account.
  */
 export const packagesOfCodeRepositories = query({
   args: { codeRepositoryIds: v.array(v.string()) },

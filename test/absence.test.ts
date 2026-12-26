@@ -21,6 +21,7 @@ interface Asked {
 
 const ORGANIZATION = "acme-organization";
 const HOLDER = "repository:1";
+const DEPLOY_SETUP_HOLDER = "organization:deploy-setup:550e8400-e29b-41d4-a716-446655440000";
 const SESSION = '{"token":"npm-session-token-1","endable":false,"sessionExpiresAt":32503680000000}';
 const text = (body: string, status = 200) => new Response(body, { status });
 const NOT_FOUND = () => text('{"error":"Not found"}', 404);
@@ -82,6 +83,12 @@ beforeEach(async () => {
     holder: HOLDER,
     grants: ["publish", "administer"].map((permission) => ({ resourceType: "package", instance: "*", permission })),
   });
+  await write("connection:allow", {
+    organization: ORGANIZATION,
+    connection,
+    holder: DEPLOY_SETUP_HOLDER,
+    grants: [{ resourceType: "package", instance: "*", permission: "administer" }],
+  });
   asked = [];
 });
 
@@ -115,11 +122,20 @@ describe("a sealed credential", () => {
 });
 
 describe("a placeholder", () => {
-  const create = (name: string, access: string) =>
-    call("packages:create", {
+  const provision = (name: string, access: string) =>
+    call("packages:setup", {
       connection,
-      caller: { organization: ORGANIZATION, holder: HOLDER },
-      spec: { name, access, publishers: [{ repository: { owner: "acme", name: "site" }, workflowFile: "pipeline.yml", environment: "latest" }] },
+      caller: { organization: ORGANIZATION, holder: DEPLOY_SETUP_HOLDER },
+      id: name,
+      repository: {
+        provider: "git-host",
+        resourceType: "repository",
+        id: "acme/site",
+        system: "github",
+        parts: { organization: "acme", name: "site" },
+        immutableId: "1",
+      },
+      access,
     });
 
   test.each([
@@ -128,7 +144,7 @@ describe("a placeholder", () => {
     { name: "@acme/site", access: "public", sentAccess: '"access":"public"' },
   ])("of $name, asked $access, is published with $sentAccess and one two-space package.json", async ({ name, access, sentAccess }) => {
     answer = ({ method, path }) => (method === "PUT" || method === "POST" ? text("{}") : path.endsWith("/trust") ? text("[]") : NOT_FOUND());
-    expect(await create(name, access)).toMatchObject({ status: "ready", resource: { name, access } });
+    expect(await provision(name, access)).toMatchObject({ status: "ready", resource: { name, access } });
     const [published = ""] = sent("PUT");
     expect(published).toContain(`},${sentAccess},"_attachments":`);
     const [, data = ""] = published.split('"data":"');
@@ -151,9 +167,9 @@ describe("a placeholder", () => {
       status: "passkeyApproval",
       url: "https://www.npmjs.com/auth/cli/1",
     };
-    expect(JSON.stringify(await create("site", "public"))).toBe(JSON.stringify(approval));
+    expect(JSON.stringify(await provision("site", "public"))).toBe(JSON.stringify(approval));
     await write("passkeyReference:note", { organization: ORGANIZATION, passkeyId: "key-1" });
-    expect(await create("site", "public")).toEqual({ ...approval, passkeyId: "key-1" });
+    expect(await provision("site", "public")).toEqual({ ...approval, passkeyId: "key-1" });
   });
 });
 

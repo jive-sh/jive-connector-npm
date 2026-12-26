@@ -90,8 +90,7 @@ const partsMatchRepository = (parts: Readonly<Record<string, string>>, repositor
   Option.exists(Record.get(parts, "organization"), (organization) => organization.toLowerCase() === repository.owner.toLowerCase()) &&
   Option.exists(Record.get(parts, "name"), (name) => name.toLowerCase() === repository.name.toLowerCase());
 
-const isAllowedSetupHolder = (holder: string, codeRepositoryId: string): boolean =>
-  DEPLOY_SETUP_HOLDER.test(holder) || holder === `repository:${codeRepositoryId}`;
+const isAllowedSetupHolder = (holder: string): boolean => DEPLOY_SETUP_HOLDER.test(holder);
 
 const refused = (reason: string) => ({ status: "refused" as const, reason });
 const inProgress = { status: "inProgress" as const, retryAfterSeconds: RETRY_AFTER_SECONDS };
@@ -536,22 +535,6 @@ const provisionForRepository = (
     );
   });
 
-/** Provisions with the package's claim held, and records what it did: the standard call, as `packages.create`. */
-const provisionOwned = (
-  call: ResourceCall,
-  input: {
-    readonly packageName: string;
-    readonly access: Access;
-    readonly publishers: ReadonlyArray<Publisher>;
-  },
-) =>
-  Effect.gen(function* () {
-    if (Option.isSome(call.maybeImmutableIds)) return pinnedName();
-    const maybeRepository = repositoryOf(call.caller.holder);
-    if (Option.isNone(maybeRepository)) return refused("only a code repository's deploy job or its owner provisions a package");
-    return yield* provisionForRepository(call, { ...input, codeRepositoryId: maybeRepository.value });
-  });
-
 /** Whether the holder is a code repository and the package is bound to, or reserved for, another. An account's holder is no repository. */
 const isAnothers = (ctx: SystemCtx, holder: string, packageName: string): Effect.Effect<boolean, SystemFailure> =>
   Effect.map(
@@ -688,10 +671,16 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
         ),
     },
     package: {
-      create: (input) => provisionOwned(input, { packageName: input.spec.name, access: input.spec.access, publishers: input.spec.publishers }),
+      create: (input) =>
+        Effect.succeed(
+          Option.isSome(input.maybeImmutableIds) ? pinnedName() : refused("npm packages and trusted publishers are configured only through packages.setup"),
+        ),
       setup: (input) =>
         Effect.gen(function* () {
           if (Option.isSome(input.maybeImmutableIds)) return pinnedName();
+          if (!isAllowedSetupHolder(input.caller.holder)) {
+            return refused("only the organization's deploy setup may set up a package");
+          }
           const { repository } = input;
           if (repository.provider !== "git-host" || repository.resourceType !== "repository") {
             return refused('packages.setup requires a "git-host" "repository" resource reference');
@@ -713,9 +702,6 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
             return refused("packages.setup requires the repository's lasting numeric immutableId");
           }
           const codeRepositoryId = maybeImmutableId.value;
-          if (!isAllowedSetupHolder(input.caller.holder, codeRepositoryId)) {
-            return refused("only the organization's deploy setup or the linked code repository may set up a package");
-          }
           const access = Option.getOrElse(Option.fromUndefinedOr(input.access), () => "public" as const);
           const workflowFile = Option.getOrElse(Option.fromUndefinedOr(input.workflowFile), () => PIPELINE_WORKFLOW_FILE);
           if (workflowFile.trim() === "" || workflowFile !== workflowFile.trim() || workflowFile.includes("/") || workflowFile.includes("\\")) {
@@ -768,12 +754,14 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
           const { id, changes, ctx, caller, token } = input;
           if (Option.isSome(input.maybeImmutableIds)) return pinnedName();
           if (!isPackageName(id)) return notAName(id);
+          if (Option.isSome(Option.fromUndefinedOr(changes.publishers))) {
+            return refused("trusted publishers are configured only through packages.setup");
+          }
           const maybeRecord = yield* maybeFound(() => ctx.runQuery(internal.resource.packageRecord, { packageName: id }));
           const maybeRepository = repositoryOf(caller.holder);
           if (Option.isNone(maybeRecord) || Option.isNone(maybeRepository)) return { status: "missing" as const };
           if (maybeRecord.value.codeRepositoryId !== maybeRepository.value) return notBoundHere(id);
           const maybeAccess = Option.fromUndefinedOr(changes.access);
-          const maybePublishers = Option.fromUndefinedOr(changes.publishers);
           if (Option.isSome(maybeAccess)) {
             const access = maybeAccess.value;
             const resumed = yield* resumePasskey(input, id, "access");
@@ -800,7 +788,6 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
                   return yield* (yield* NpmRegistry).access({ packageName: id, account: token });
                 }),
               );
-          if (Option.isSome(maybePublishers)) return yield* provisionOwned(input, { packageName: id, access: current, publishers: maybePublishers.value });
           const known = knownPublishers(
             yield* onNpm(
               Effect.gen(function* () {

@@ -11,10 +11,10 @@ export default defineSchema({
   trustRequests: defineTable(trustRequest).index("by_organization", ["organization"]),
 
   /**
-   * Each package `packages.create` provisioned. It is bound to the code repository that first provisioned it
-   * (`codeRepositoryId`, the installing app's id). `trustedPublishers` records when Jive registered each environment's
-   * publisher, because npm doesn't say whether an unvalidated publisher is still waiting for its first publish or
-   * expired. The rows and their shape are the ones this connector stored under its earlier package name.
+   * Each package `packages.setup` (or `trustSetup`) provisioned. It is bound to the code repository that first
+   * provisioned it (`codeRepositoryId`, the installing app's id). `trustedPublishers` records when Jive registered each
+   * environment's publisher, because npm doesn't say whether an unvalidated publisher is still waiting for its first
+   * publish or expired. The rows and their shape are the ones this connector stored under its earlier package name.
    */
   packages: defineTable({
     packageName: v.string(),

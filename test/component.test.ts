@@ -94,11 +94,18 @@ interface FakePackage {
   readonly maintainers: ReadonlyArray<string>;
   readonly trust: Array<typeof Publisher.Type & { readonly id: string }>;
   readonly versions: ReadonlyArray<string>;
+  readonly access: "public" | "private";
   /** When the package was unpublished: npm then keeps only a stub of its document. */
   readonly maybeUnpublishedAt: Option.Option<string>;
 }
 /** A package these accounts maintain, with no publisher and no version. */
-const maintainedBy = (...maintainers: ReadonlyArray<string>): FakePackage => ({ maintainers, trust: [], versions: [], maybeUnpublishedAt: Option.none() });
+const maintainedBy = (...maintainers: ReadonlyArray<string>): FakePackage => ({
+  maintainers,
+  trust: [],
+  versions: [],
+  access: "public",
+  maybeUnpublishedAt: Option.none(),
+});
 /** The publisher of acme/site's pipeline.yml in `latest`. */
 const SITE_PUBLISHER = { id: "trust-1", type: "github", claims: { repository: "acme/site", workflow_ref: { file: "pipeline.yml" }, environment: "latest" } };
 /** Keeps the publishers a request adds, each under the next id. */
@@ -218,7 +225,18 @@ async function answer(request: Request): Promise<Response> {
   }
   // A path's segments are a package's name as npm reads it: case-sensitive.
   const segments = segmentsOf(pathname);
-  if (pathname.startsWith("/-/package/") && at(segments, 3) === "visibility") return json({ [at(segments, 2)]: "public" });
+  if (pathname.startsWith("/-/package/") && at(segments, 3) === "visibility") {
+    const access = Option.match(packageNamed(at(segments, 2)), { onNone: () => "public", onSome: (found) => found.access });
+    return json({ [at(segments, 2)]: access });
+  }
+  if (pathname.startsWith("/-/package/") && at(segments, 3) === "access" && request.method === "POST") {
+    const maybeFound = packageNamed(at(segments, 2));
+    if (Option.isNone(maybeFound)) return no(404);
+    if (npm.guarded) return guarded();
+    const { access } = bodyOf(Schema.Struct({ access: Schema.Literals(["public", "private"]) }), body);
+    npm.packages.set(at(segments, 2), { ...maybeFound.value, access });
+    return json({ ok: true });
+  }
   if (pathname.startsWith("/-/package/") && at(segments, 3) === "trust") {
     const maybeFound = packageNamed(at(segments, 2));
     if (Option.isNone(maybeFound)) return no(404);
@@ -282,10 +300,19 @@ interface Repository {
   readonly owner: string;
   readonly name: string;
 }
-const SITE: Repository = { id: "site", owner: "acme", name: "site" };
-const DOCS: Repository = { id: "docs", owner: "acme", name: "docs" };
+const DEPLOY_SETUP_HOLDER = "organization:deploy-setup:550e8400-e29b-41d4-a716-446655440000";
+const SITE: Repository = { id: "101", owner: "acme", name: "site" };
+const DOCS: Repository = { id: "102", owner: "acme", name: "docs" };
 
 const callerOf = (repository: Repository, organization = ORGANIZATION) => ({ holder: `repository:${repository.id}`, organization });
+const repositoryRefOf = (repository: Repository): Args => ({
+  provider: "git-host",
+  resourceType: "repository",
+  id: `${repository.owner}/${repository.name}`,
+  system: "github",
+  parts: { organization: repository.owner, name: repository.name },
+  immutableId: repository.id,
+});
 const everyPackage = (permission: string) => ({ resourceType: "package", instance: "*", permission });
 const publishersOf = (repository: Repository) => [
   { repository: { owner: repository.owner, name: repository.name }, workflowFile: "pipeline.yml", environment: "latest" },
@@ -311,6 +338,7 @@ const connect = async (blob: NpmBlob = SESSION()): Promise<string> => {
 /** A connection both repositories hold every package permission on, so only the binding separates them. */
 const connectForBoth = async (blob: NpmBlob = SESSION()): Promise<string> => {
   const id = await connect(blob);
+  await allow(id, DEPLOY_SETUP_HOLDER, [everyPackage("administer")]);
   for (const repository of [SITE, DOCS]) await allow(id, `repository:${repository.id}`, [everyPackage("publish"), everyPackage("administer")]);
   return id;
 };
@@ -322,11 +350,12 @@ test("single-account installations let the npm account reconnect without changin
     expect(await connect()).toBe(first);
   }));
 
-const create = (input: { readonly connection: string; readonly repository: Repository; readonly name: string }, organization = ORGANIZATION) =>
-  run("packages:create", {
+const provision = (input: { readonly connection: string; readonly repository: Repository; readonly name: string }, organization = ORGANIZATION) =>
+  run("packages:setup", {
     connection: input.connection,
-    caller: callerOf(input.repository, organization),
-    spec: { name: input.name, access: "public", publishers: publishersOf(input.repository) },
+    caller: { holder: DEPLOY_SETUP_HOLDER, organization },
+    id: input.name,
+    repository: repositoryRefOf(input.repository),
   });
 
 interface JobToken {
@@ -394,68 +423,176 @@ const issue = async (connection: string, repository: Repository, name: string, c
 const rows = () => t.run(async (ctx) => await ctx.db.query("packages").collect());
 
 describe("packages.create", () => {
+  test.each([
+    { name: "repository:<id>", holder: `repository:${SITE.id}` },
+    { name: "person:*", holder: "person:alice" },
+    { name: "workflow:*", holder: "workflow:run-1" },
+    { name: "organization:acme", holder: "organization:acme" },
+    { name: "organization:deploy-setup:<uuid>", holder: DEPLOY_SETUP_HOLDER },
+  ])("refuses $name with or without publishers, even when granted publish and administer, before npm is asked", async ({ holder }) => {
+    const id = await connect();
+    await allow(id, holder, [everyPackage("publish"), everyPackage("administer")]);
+    npm.requests = [];
+    for (const publishers of [publishersOf(SITE), []]) {
+      expect(
+        await run("packages:create", {
+          connection: id,
+          caller: { holder, organization: ORGANIZATION },
+          spec: { name: "@acme/site", access: "public", publishers },
+        }),
+      ).toEqual({ status: "refused", reason: "npm packages and trusted publishers are configured only through packages.setup" });
+    }
+    expect(npm.requests).toEqual([]);
+    expect(await rows()).toEqual([]);
+    expect(await t.run(async (ctx) => await ctx.db.query("provisioningClaims").collect())).toEqual([]);
+  });
+
+  test("still enforces the publish grant and pinned immutableId grant checks before npm is asked", async () => {
+    const id = await connect();
+    npm.requests = [];
+    expect(
+      await run("packages:create", {
+        connection: id,
+        caller: callerOf(SITE),
+        spec: { name: "@acme/site", access: "public", publishers: publishersOf(SITE) },
+      }),
+    ).toMatchObject({ status: "refused", reason: expect.stringContaining(`has no grant of "publish" on the package "@acme/site"`) });
+    await allow(id, `repository:${SITE.id}`, [{ resourceType: "package", instance: "@acme/site", permission: "publish", immutableId: "former-package" }]);
+    expect(
+      await run("packages:create", {
+        connection: id,
+        caller: callerOf(SITE),
+        spec: { name: "@acme/site", access: "public", publishers: publishersOf(SITE) },
+      }),
+    ).toEqual({ status: "refused", reason: "npm exposes no immutable resource id to compare with this grant" });
+    expect(npm.requests).toEqual([]);
+  });
+});
+
+describe("packages.update", () => {
+  test.each([
+    { name: "the bound repository:<id>", holder: `repository:${SITE.id}` },
+    { name: "another repository:<id>", holder: `repository:${DOCS.id}` },
+    { name: "person:*", holder: "person:alice" },
+    { name: "workflow:*", holder: "workflow:run-1" },
+    { name: "organization:deploy-setup:<uuid>", holder: DEPLOY_SETUP_HOLDER },
+  ])("refuses caller-supplied publishers from $name even when granted publish and administer, without changing access or asking npm", async ({ holder }) => {
+    const id = await connectForBoth();
+    await provision({ connection: id, repository: SITE, name: "@acme/site" });
+    await allow(id, holder, [everyPackage("publish"), everyPackage("administer")]);
+    npm.requests = [];
+    for (const changes of [{ publishers: publishersOf(DOCS) }, { publishers: [] }, { access: "restricted", publishers: publishersOf(SITE) }]) {
+      expect(
+        await run("packages:update", {
+          connection: id,
+          caller: { holder, organization: ORGANIZATION },
+          id: "@acme/site",
+          changes,
+        }),
+      ).toEqual({ status: "refused", reason: "trusted publishers are configured only through packages.setup" });
+    }
+    expect(npm.requests).toEqual([]);
+    expect(Option.map(packageNamed("@acme/site"), ({ access }) => access)).toEqual(Option.some("public"));
+    expect(trustOf("@acme/site")).toEqual(Option.some([SITE_PUBLISHER]));
+  });
+
+  test("allows non-publisher updates (access change and readback) for the bound repository", async () => {
+    const id = await connectForBoth();
+    await provision({ connection: id, repository: SITE, name: "@acme/site" });
+    npm.requests = [];
+    expect(
+      await run("packages:update", {
+        connection: id,
+        caller: callerOf(SITE),
+        id: "@acme/site",
+        changes: { access: "restricted" },
+      }),
+    ).toEqual({
+      status: "ready",
+      resource: {
+        id: "@acme/site",
+        name: "@acme/site",
+        access: "restricted",
+        publishers: [{ repository: { owner: "acme", name: "site" }, workflowFile: "pipeline.yml", environment: "latest", status: "unvalidated" }],
+      },
+    });
+    expect(Option.map(packageNamed("@acme/site"), ({ access }) => access)).toEqual(Option.some("private"));
+
+    npm.requests = [];
+    expect(
+      await run("packages:update", {
+        connection: id,
+        caller: callerOf(SITE),
+        id: "@acme/site",
+        changes: {},
+      }),
+    ).toMatchObject({ status: "ready", resource: { id: "@acme/site", access: "restricted" } });
+    expect(npm.requests.filter((request) => !request.startsWith("GET"))).toEqual([]);
+
+    npm.guarded = true;
+    expect(
+      await run("packages:update", {
+        connection: id,
+        caller: callerOf(SITE),
+        id: "@acme/site",
+        changes: { access: "public" },
+      }),
+    ).toMatchObject({ status: "passkeyApproval", url: SECURITY_KEY_PAGE, rpId: "www.npmjs.com" });
+  });
+
+  test("returns missing for non-repository callers when publishers are omitted and refuses another repository", async () => {
+    const id = await connectForBoth();
+    await provision({ connection: id, repository: SITE, name: "@acme/site" });
+    await allow(id, "person:alice", [everyPackage("administer")]);
+    npm.requests = [];
+    expect(
+      await run("packages:update", {
+        connection: id,
+        caller: { holder: "person:alice", organization: ORGANIZATION },
+        id: "@acme/site",
+        changes: { access: "restricted" },
+      }),
+    ).toEqual({ status: "missing" });
+    expect(
+      await run("packages:update", {
+        connection: id,
+        caller: callerOf(DOCS),
+        id: "@acme/site",
+        changes: { access: "restricted" },
+      }),
+    ).toEqual({ status: "refused", reason: "@acme/site is provisioned for another code repository" });
+    expect(npm.requests).toEqual([]);
+  });
+});
+
+describe("provisioning", () => {
   test("leaves an active provisioning claim alone without asking npm", async () => {
     const id = await connectForBoth();
     await t.run(async (ctx) => {
       await ctx.db.insert("provisioningClaims", { packageName: "@acme/site", holder: "other-job", expiresAt: Date.now() + 60_000 });
     });
     npm.requests = [];
-    expect(await create({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({ status: "inProgress", retryAfterSeconds: 10 });
+    expect(await provision({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({ status: "inProgress", retryAfterSeconds: 10 });
     expect(npm.requests).toEqual([]);
     expect(await rows()).toEqual([]);
     expect(await t.run(async (ctx) => await ctx.db.query("provisioningClaims").collect())).toMatchObject([{ holder: "other-job" }]);
   });
 
-  test.each([
-    { name: "no publisher", publishers: [] },
-    {
-      name: "a publisher with no environment",
-      publishers: [{ repository: { owner: SITE.owner, name: SITE.name }, workflowFile: "pipeline.yml", environment: "" }],
-    },
-  ])("refuses $name before any npm request or claim", async ({ publishers }) => {
+  test("creates the package, registers the publisher and binds the package to its repository", async () => {
     const id = await connectForBoth();
-    npm.requests = [];
-    expect(await run("packages:create", { connection: id, caller: callerOf(SITE), spec: { name: "@acme/site", access: "public", publishers } })).toMatchObject({
-      status: "refused",
-    });
-    expect(npm.requests).toEqual([]);
-    expect(await rows()).toEqual([]);
-    expect(await t.run(async (ctx) => await ctx.db.query("provisioningClaims").collect())).toEqual([]);
-  });
-
-  test.each([
-    { name: "organization:acme", holder: "organization:acme" },
-    { name: "organization:deploy-setup:<uuid>", holder: "organization:deploy-setup:550e8400-e29b-41d4-a716-446655440000" },
-  ])("refuses $name, whatever it was granted, before npm is asked", async ({ holder }) => {
-    const id = await connectForBoth();
-    await allow(id, holder, [everyPackage("publish"), everyPackage("administer")]);
-    npm.requests = [];
-    expect(
-      await run("packages:create", {
-        connection: id,
-        caller: { holder, organization: ORGANIZATION },
-        spec: { name: "@acme/site", access: "public", publishers: publishersOf(SITE) },
-      }),
-    ).toMatchObject({ status: "refused", reason: "only a code repository's deploy job or its owner provisions a package" });
-    expect(npm.requests).toEqual([]);
-    expect(await rows()).toEqual([]);
-  });
-
-  test("creates the package, registers the caller's publisher and binds the package to its repository", async () => {
-    const id = await connectForBoth();
-    expect(await create({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({
+    expect(await provision({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({
       status: "ready",
       resource: { id: "@acme/site", publishers: [{ status: "unvalidated" }] },
     });
     expect(trustOf("@acme/site")).toEqual(Option.some([SITE_PUBLISHER]));
-    expect(await rows()).toMatchObject([{ packageName: "@acme/site", codeRepositoryId: "site", trustedPublishers: [{ environment: "latest" }] }]);
+    expect(await rows()).toMatchObject([{ packageName: "@acme/site", codeRepositoryId: SITE.id, trustedPublishers: [{ environment: "latest" }] }]);
   });
 
   test("again changes nothing at npm", async () => {
     const id = await connectForBoth();
-    await create({ connection: id, repository: SITE, name: "@acme/site" });
+    await provision({ connection: id, repository: SITE, name: "@acme/site" });
     npm.requests = [];
-    expect(await create({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({ status: "ready" });
+    expect(await provision({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({ status: "ready" });
     expect(npm.requests.filter((request) => !request.startsWith("GET"))).toEqual([]);
   });
 
@@ -466,32 +603,32 @@ describe("packages.create", () => {
     await t.run(async (ctx) => {
       await ctx.db.insert("packages", {
         packageName: "@acme/site",
-        codeRepositoryId: "site",
+        codeRepositoryId: SITE.id,
         trustedPublishers: [{ environment: "latest", registeredAt }],
         lastProvisionedAt: registeredAt,
       });
     });
-    expect(await create({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({ status: "ready" });
-    expect(await rows()).toMatchObject([{ codeRepositoryId: "site", trustedPublishers: [{ environment: "latest", registeredAt }] }]);
+    expect(await provision({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({ status: "ready" });
+    expect(await rows()).toMatchObject([{ codeRepositoryId: SITE.id, trustedPublishers: [{ environment: "latest", registeredAt }] }]);
   });
 
   test("answers npm's page when npm wants its security key, binding nothing, and lets the next caller in", async () => {
     const id = await connectForBoth();
     npm.guarded = true;
-    expect(await create({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({
+    expect(await provision({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({
       status: "passkeyApproval",
       url: SECURITY_KEY_PAGE,
       rpId: "www.npmjs.com",
     });
     expect(await rows()).toEqual([]);
     npm.guarded = false;
-    expect(await create({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({ status: "ready" });
+    expect(await provision({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({ status: "ready" });
   });
 
   test("a guarded write names the passkey reference carried on the connection", async () => {
     const id = await connectForBoth({ ...SESSION(), maybePasskeyId: Option.some("org-passkey-1") });
     npm.guarded = true;
-    expect(await create({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({
+    expect(await provision({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({
       status: "passkeyApproval",
       url: SECURITY_KEY_PAGE,
       rpId: "www.npmjs.com",
@@ -503,7 +640,7 @@ describe("packages.create", () => {
     const id = await connectForBoth();
     expect(await write("passkeyReference:note", { organization: ORGANIZATION, passkeyId: "noted-passkey" })).toBeNull();
     npm.guarded = true;
-    expect(await create({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({
+    expect(await provision({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({
       status: "passkeyApproval",
       rpId: "www.npmjs.com",
       passkeyId: "noted-passkey",
@@ -541,10 +678,10 @@ describe("packages.create", () => {
       await withEnvironment({ NPM_REGISTRY_URL: autoServer.url.origin }, async () => {
         t = convexTest(schema, { ...modules, "/convex/keys.ts": async () => passkey.functions });
         const id = await connect();
-        await allow(id, `repository:${SITE.id}`, [everyPackage("publish")]);
+        await allow(id, DEPLOY_SETUP_HOLDER, [everyPackage("administer")]);
         await write("connection:configurePasskeySigner", { organization: ORGANIZATION, signer: await run("keys:handle", {}), key: "npm-connector-key" });
         expect((await accounts()).map(({ status }) => status)).toEqual([{ _tag: "SetupIncomplete", missing: ["passkey"] }]);
-        expect(await create({ connection: id, repository: SITE, name: "@acme/auto" })).toMatchObject({
+        expect(await provision({ connection: id, repository: SITE, name: "@acme/auto" })).toMatchObject({
           status: "ready",
           resource: { id: "@acme/auto", publishers: [{ status: "unvalidated" }] },
         });
@@ -561,7 +698,7 @@ describe("packages.create", () => {
   test("refuses a package the account doesn't maintain", async () => {
     const id = await connectForBoth();
     npm.packages.set("@acme/site", maintainedBy("someone-else"));
-    expect(await create({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({
+    expect(await provision({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({
       status: "refused",
       reason: expect.stringContaining("does not maintain it"),
     });
@@ -572,18 +709,19 @@ describe("a package bound to one repository", () => {
   let id: string;
   beforeEach(async () => {
     id = await connectForBoth();
-    await create({ connection: id, repository: SITE, name: "@acme/site" });
+    await provision({ connection: id, repository: SITE, name: "@acme/site" });
     npm.requests = [];
   });
 
   test("is refused to another that holds every package permission, before npm is asked", async () => {
-    expect(await create({ connection: id, repository: DOCS, name: "@acme/site" })).toMatchObject({
+    expect(await provision({ connection: id, repository: DOCS, name: "@acme/site" })).toMatchObject({
       status: "refused",
       reason: expect.stringContaining("another code repository"),
     });
-    expect(
-      await run("packages:update", { connection: id, caller: callerOf(DOCS), id: "@acme/site", changes: { publishers: publishersOf(DOCS) } }),
-    ).toMatchObject({ status: "refused" });
+    expect(await run("packages:update", { connection: id, caller: callerOf(DOCS), id: "@acme/site", changes: { access: "restricted" } })).toMatchObject({
+      status: "refused",
+      reason: expect.stringContaining("another code repository"),
+    });
     expect(await run("packages:remove", { connection: id, caller: callerOf(DOCS), id: "@acme/site" })).toMatchObject({ status: "refused" });
     expect(await run("packages:get", { connection: id, caller: callerOf(DOCS), id: "@acme/site" })).toEqual({ status: "missing" });
     expect(npm.requests).toEqual([]);
@@ -599,9 +737,9 @@ describe("a package bound to one repository", () => {
     { name: "." },
     { name: ".." },
   ])("can't be reached by another through the name $name", async ({ name }) => {
-    expect(await create({ connection: id, repository: DOCS, name })).toMatchObject({ status: "refused" });
+    expect(await provision({ connection: id, repository: DOCS, name })).toMatchObject({ status: "refused" });
     expect(npm.requests).toEqual([]);
-    for (const [call, args] of Object.entries({ get: {}, update: { changes: { publishers: publishersOf(DOCS) } }, remove: {} })) {
+    for (const [call, args] of Object.entries({ get: {}, update: { changes: { access: "restricted" } }, remove: {} })) {
       expect(await run(`packages:${call}`, { connection: id, caller: callerOf(DOCS), id: name, ...args })).toEqual(
         expect.objectContaining({ status: expect.stringMatching(/^(missing|refused)$/) }),
       );
@@ -616,15 +754,15 @@ describe("a package bound to one repository", () => {
     npm.packages.set("@acme/new", maintainedBy("acme-bot"));
     npm.onAddPublisher = async () => {
       await t.run(async (ctx) => {
-        await ctx.db.insert("packages", { packageName: "@acme/new", codeRepositoryId: "docs", trustedPublishers: [], lastProvisionedAt: 1 });
+        await ctx.db.insert("packages", { packageName: "@acme/new", codeRepositoryId: DOCS.id, trustedPublishers: [], lastProvisionedAt: 1 });
       });
     };
-    expect(await create({ connection: id, repository: SITE, name: "@acme/new" })).toMatchObject({
+    expect(await provision({ connection: id, repository: SITE, name: "@acme/new" })).toMatchObject({
       status: "refused",
       reason: expect.stringContaining("another code repository"),
     });
     expect((await rows()).filter((row) => row.packageName === "@acme/new")).toMatchObject([
-      { codeRepositoryId: "docs", trustedPublishers: [], lastProvisionedAt: 1 },
+      { codeRepositoryId: DOCS.id, trustedPublishers: [], lastProvisionedAt: 1 },
     ]);
   });
 
@@ -640,31 +778,31 @@ describe("a package bound to one repository", () => {
           await ctx.db.patch(claim._id, { expiresAt: 0 });
       });
     };
-    expect(await create({ connection: id, repository: SITE, name })).toMatchObject({ status: "inProgress" });
+    expect(await provision({ connection: id, repository: SITE, name })).toMatchObject({ status: "inProgress" });
     expect(Option.map(trustOf(name), ({ length }) => length)).toEqual(Option.some(1));
     expect((await rows()).some((row) => row.packageName === name)).toBe(false);
     npm.requests = [];
     expect(await issue(id, SITE, name)).toMatchObject({ status: "unavailable" });
     const ready = await read("resource:packagesOfCodeRepositories", { codeRepositoryIds: [SITE.id] });
     expect(named(ready).map(({ packageName }) => packageName)).not.toContain(name);
-    expect(await create({ connection: id, repository: DOCS, name })).toMatchObject({ status: "refused" });
+    expect(await provision({ connection: id, repository: DOCS, name })).toMatchObject({ status: "refused" });
     const foreign = { connection: id, caller: callerOf(DOCS), id: name };
     expect(await run("packages:get", foreign)).toEqual({ status: "missing" });
     expect(await run("packages:remove", foreign)).toMatchObject({ status: "refused" });
     expect(npm.requests).toEqual([]);
     npm.onAddPublisher = async () => {};
-    expect(await create({ connection: id, repository: SITE, name })).toMatchObject({ status: "ready" });
+    expect(await provision({ connection: id, repository: SITE, name })).toMatchObject({ status: "ready" });
     expect(npm.requests.every((request) => request.startsWith("GET"))).toBe(true);
     expect((await rows()).filter((row) => row.packageName === name)).toMatchObject([
-      { codeRepositoryId: "site", trustedPublishers: [{ environment: "latest" }] },
+      { codeRepositoryId: SITE.id, trustedPublishers: [{ environment: "latest" }] },
     ]);
   });
 
   test("scope listings require an account holder with a grant", async () => {
-    await create({ connection: id, repository: DOCS, name: "@acme/docs" });
+    await provision({ connection: id, repository: DOCS, name: "@acme/docs" });
     npm.requests = [];
     const list = (holder: string) => run("packages:list", { connection: id, caller: { holder, organization: ORGANIZATION }, parent: { scope: "@acme" } });
-    expect(await list("repository:site")).toMatchObject({ status: "refused" });
+    expect(await list(`repository:${SITE.id}`)).toMatchObject({ status: "refused" });
     expect(npm.requests).toEqual([]);
     expect(await list("account:admin")).toMatchObject({ status: "refused" });
     await allow(id, "account:admin", [everyPackage("publish")]);
@@ -678,7 +816,7 @@ describe("packages.remove", () => {
   let id: string;
   beforeEach(async () => {
     id = await connectForBoth();
-    expect(await create({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({ status: "ready" });
+    expect(await provision({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({ status: "ready" });
     npm.requests = [];
   });
 
@@ -741,7 +879,7 @@ describe("packages.remove", () => {
     });
     expect(npm.requests).toEqual([READ, DELETE]);
     expect(unpublished()).toBe(false);
-    expect(await rows()).toMatchObject([{ packageName: "@acme/site", codeRepositoryId: "site" }]);
+    expect(await rows()).toMatchObject([{ packageName: "@acme/site", codeRepositoryId: SITE.id }]);
     expect(await claims()).toEqual([]);
     // The caller may try again: once npm's condition no longer holds, the same removal goes through.
     npm.unpublishRefusals.delete("@acme/site");
@@ -749,7 +887,7 @@ describe("packages.remove", () => {
   });
 
   test("refuses a caller with no grant to administer the package, before npm is asked", async () => {
-    await allow(id, "repository:site", [everyPackage("publish")]);
+    await allow(id, `repository:${SITE.id}`, [everyPackage("publish")]);
     expect(await remove(SITE)).toEqual({ status: "refused", reason: expect.stringContaining(`has no grant of "administer" on the package "@acme/site"`) });
     expect(npm.requests).toEqual([]);
     expect(unpublished()).toBe(false);
@@ -759,7 +897,7 @@ describe("packages.remove", () => {
     expect(await remove(DOCS)).toEqual({ status: "refused", reason: "@acme/site is provisioned for another code repository" });
     expect(npm.requests).toEqual([]);
     expect(unpublished()).toBe(false);
-    expect(await rows()).toMatchObject([{ packageName: "@acme/site", codeRepositoryId: "site" }]);
+    expect(await rows()).toMatchObject([{ packageName: "@acme/site", codeRepositoryId: SITE.id }]);
   });
 
   test("refuses while another call holds the package's claim, before npm is asked", async () => {
@@ -774,18 +912,18 @@ describe("packages.remove", () => {
 
 test("a grant on one package doesn't reach another npm keeps under the same letters", async () => {
   const id = await connect();
-  await allow(id, "repository:docs", [{ resourceType: "package", instance: "jsonstream", permission: "publish" }]);
+  await allow(id, DEPLOY_SETUP_HOLDER, [{ resourceType: "package", instance: "jsonstream", permission: "administer" }]);
   npm.packages.set("JSONStream", maintainedBy("acme-bot"));
-  expect(await create({ connection: id, repository: DOCS, name: "JSONStream" })).toMatchObject({ status: "refused" });
+  expect(await provision({ connection: id, repository: DOCS, name: "JSONStream" })).toMatchObject({ status: "refused" });
   expect(trustOf("JSONStream")).toEqual(Option.some([]));
 });
 
 describe("another organization", () => {
   test("is refused holding the same grant, before npm is asked", async () => {
     const id = await connectForBoth();
-    await create({ connection: id, repository: SITE, name: "@acme/site" });
+    await provision({ connection: id, repository: SITE, name: "@acme/site" });
     npm.requests = [];
-    expect(await create({ connection: id, repository: SITE, name: "@acme/site" }, OTHER_ORGANIZATION)).toEqual({
+    expect(await provision({ connection: id, repository: SITE, name: "@acme/site" }, OTHER_ORGANIZATION)).toEqual({
       status: "refused",
       reason: "the connection doesn't exist",
     });
@@ -801,8 +939,8 @@ describe("connection.issue", () => {
   let id: string;
   beforeEach(async () => {
     id = await connectForBoth();
-    await create({ connection: id, repository: SITE, name: "@acme/site" });
-    await create({ connection: id, repository: DOCS, name: "@acme/docs" });
+    await provision({ connection: id, repository: SITE, name: "@acme/site" });
+    await provision({ connection: id, repository: DOCS, name: "@acme/docs" });
     npm.requests = [];
   });
 
@@ -862,7 +1000,7 @@ describe("connection.issue", () => {
   });
 
   test("refuses a job with no grant on the package", async () => {
-    await allow(id, "repository:site", []);
+    await allow(id, `repository:${SITE.id}`, []);
     expect(await issue(id, SITE, "@acme/site")).toMatchObject({ status: "refused", reason: expect.stringContaining("has no grant") });
     expect(npm.requests).toEqual([]);
   });
@@ -900,8 +1038,8 @@ describe("connection.issue", () => {
 describe("the connection", () => {
   test("refuses an immutable-id grant npm cannot compare, before asking npm", async () => {
     const id = await connectForBoth();
-    await create({ connection: id, repository: SITE, name: "@acme/site" });
-    await allow(id, "repository:site", [{ resourceType: "package", instance: "@acme/site", permission: "publish", immutableId: "former-package" }]);
+    await provision({ connection: id, repository: SITE, name: "@acme/site" });
+    await allow(id, `repository:${SITE.id}`, [{ resourceType: "package", instance: "@acme/site", permission: "publish", immutableId: "former-package" }]);
     npm.requests = [];
     expect(await run("packages:get", { connection: id, caller: callerOf(SITE), id: "@acme/site" })).toEqual({ status: "missing" });
     expect(await issue(id, SITE, "@acme/site")).toMatchObject({ status: "refused" });
@@ -1017,18 +1155,10 @@ describe("resource types", () => {
 });
 
 describe("packages.setup", () => {
-  const DEPLOY_SETUP_HOLDER = "organization:deploy-setup:550e8400-e29b-41d4-a716-446655440000";
   const DEPLOY_SETUP_UPPER = "organization:deploy-setup:550E8400-E29B-41D4-A716-446655440000";
-  const NUMERIC_SITE: Repository = { id: "101", owner: "acme", name: "site" };
-  const NUMERIC_DOCS: Repository = { id: "102", owner: "acme", name: "docs" };
-  const SITE_REF: Args = {
-    provider: "git-host",
-    resourceType: "repository",
-    id: "acme/site",
-    system: "github",
-    parts: { organization: "acme", name: "site" },
-    immutableId: NUMERIC_SITE.id,
-  };
+  const NUMERIC_SITE: Repository = SITE;
+  const NUMERIC_DOCS: Repository = DOCS;
+  const SITE_REF: Args = repositoryRefOf(SITE);
 
   interface SetupCall {
     readonly holder: string;
@@ -1085,11 +1215,13 @@ describe("packages.setup", () => {
   });
 
   test.each([
+    { name: "the linked repository:<immutableId>", holder: `repository:${NUMERIC_SITE.id}` },
     { name: "a different repository holder", holder: `repository:${NUMERIC_DOCS.id}` },
     { name: "deploy-setup with no UUID", holder: "organization:deploy-setup:" },
     { name: "deploy-setup with a non-UUID suffix", holder: "organization:deploy-setup:not-a-uuid" },
     { name: "deploy-setup with trailing text", holder: `${DEPLOY_SETUP_HOLDER}-extra` },
     { name: "another organization holder", holder: "organization:other" },
+    { name: "a person holder", holder: "person:alice" },
     { name: "a workflow holder", holder: "workflow:run-1" },
     { name: "a user holder", holder: "user:alice" },
     { name: "an account holder", holder: "account:owner" },
@@ -1099,7 +1231,7 @@ describe("packages.setup", () => {
     npm.requests = [];
     expect(await setupPackage(id, (usual) => ({ ...usual, holder }))).toMatchObject({
       status: "refused",
-      reason: "only the organization's deploy setup or the linked code repository may set up a package",
+      reason: "only the organization's deploy setup may set up a package",
     });
     expect(npm.requests).toEqual([]);
     expect(await rows()).toEqual([]);
@@ -1108,7 +1240,6 @@ describe("packages.setup", () => {
   test.each([
     { name: "organization:deploy-setup with lowercase UUID", holder: DEPLOY_SETUP_HOLDER },
     { name: "organization:deploy-setup with uppercase UUID", holder: DEPLOY_SETUP_UPPER },
-    { name: "the linked repository:<immutableId>", holder: `repository:${NUMERIC_SITE.id}` },
   ])("allows $name when granted administer", async ({ holder }) => {
     const id = await connect();
     await allow(id, holder, [everyPackage("administer")]);
@@ -1318,19 +1449,25 @@ describe("packages.setup", () => {
     npm.requests = [];
     expect(await issue(id, NUMERIC_DOCS, "@acme/site")).toMatchObject({ status: "refused", reason: expect.stringContaining("another code repository") });
     expect(await run("packages:get", { connection: id, caller: callerOf(NUMERIC_DOCS), id: "@acme/site" })).toEqual({ status: "missing" });
+    expect(await run("packages:update", { connection: id, caller: callerOf(NUMERIC_DOCS), id: "@acme/site", changes: { access: "restricted" } })).toMatchObject(
+      { status: "refused", reason: expect.stringContaining("another code repository") },
+    );
     expect(
       await run("packages:update", { connection: id, caller: callerOf(NUMERIC_DOCS), id: "@acme/site", changes: { publishers: publishersOf(NUMERIC_DOCS) } }),
-    ).toMatchObject({ status: "refused", reason: expect.stringContaining("another code repository") });
+    ).toEqual({ status: "refused", reason: "trusted publishers are configured only through packages.setup" });
     expect(await run("packages:remove", { connection: id, caller: callerOf(NUMERIC_DOCS), id: "@acme/site" })).toMatchObject({
       status: "refused",
       reason: expect.stringContaining("another code repository"),
     });
     expect(npm.requests).toEqual([]);
 
-    // Bound repository can update and remove the package.
+    // Bound repository can update non-publisher fields and remove the package, while publisher updates are refused.
     expect(
       await run("packages:update", { connection: id, caller: callerOf(NUMERIC_SITE), id: "@acme/site", changes: { publishers: publishersOf(NUMERIC_SITE) } }),
-    ).toMatchObject({ status: "ready" });
+    ).toEqual({ status: "refused", reason: "trusted publishers are configured only through packages.setup" });
+    expect(await run("packages:update", { connection: id, caller: callerOf(NUMERIC_SITE), id: "@acme/site", changes: { access: "restricted" } })).toMatchObject(
+      { status: "ready", resource: { id: "@acme/site", access: "restricted" } },
+    );
     expect(await run("packages:remove", { connection: id, caller: callerOf(NUMERIC_SITE), id: "@acme/site" })).toEqual({ status: "removed" });
   });
 

@@ -107,6 +107,10 @@ async function answer(request: Request): Promise<Response> {
   if (request.method === "GET" && segments.length === 1) return packument(at(segments, 0));
   if (!isAuthorized) return new Response("Unauthorized", { status: 401 });
   if (segments.join("/") === "-/whoami") return json({ username: USERNAME });
+  if (segments.join("/").startsWith("-/package/") && at(segments, 3) === "visibility") return json({ [at(segments, 2)]: "public" });
+  if (segments.join("/").startsWith("-/package/") && at(segments, 3) === "access" && request.method === "POST") {
+    return registry.securityKeyRequired ? secondFactorChallenge() : json({ ok: true });
+  }
   if (segments.join("/").startsWith("-/package/") && at(segments, 3) === "trust") return trust(request.method, at(segments, 2), segments, body);
   if (request.method !== "PUT" || segments.length !== 1) return new Response("Not found", { status: 404 });
   if (registry.securityKeyRequired) return secondFactorChallenge();
@@ -137,27 +141,31 @@ afterAll(async () => {
   await server.stop(true);
 });
 
-describe("packages.create, against a fake registry", () => {
-  const granted = new Set<string>();
-  /** Asks for the package as a code repository that may publish, with a publisher for jive-sh/example's pipeline.yml in `latest`. */
+describe("packages.setup, against a fake registry", () => {
+  const DEPLOY_SETUP_HOLDER = "organization:deploy-setup:550e8400-e29b-41d4-a716-446655440000";
+  let setupGranted = false;
+  /** Asks for the package via deploy-time setup, with a publisher for jive-sh/example's pipeline.yml in `latest`. */
   const ensure = async (packageName: string, codeRepositoryId: string) => {
-    const holder = `repository:${codeRepositoryId}`;
-    if (!granted.has(holder)) {
+    if (!setupGranted) {
       await run("connection:allow", {
         organization: ORGANIZATION,
         connection,
-        holder,
-        grants: [{ resourceType: "package", instance: "*", permission: "publish" }],
+        holder: DEPLOY_SETUP_HOLDER,
+        grants: [{ resourceType: "package", instance: "*", permission: "administer" }],
       });
-      granted.add(holder);
+      setupGranted = true;
     }
-    return await run("packages:create", {
+    return await run("packages:setup", {
       connection,
-      caller: { organization: ORGANIZATION, holder },
-      spec: {
-        name: packageName,
-        access: "public",
-        publishers: [{ repository: { owner: "jive-sh", name: "example" }, workflowFile: "pipeline.yml", environment: "latest" }],
+      caller: { organization: ORGANIZATION, holder: DEPLOY_SETUP_HOLDER },
+      id: packageName,
+      repository: {
+        provider: "git-host",
+        resourceType: "repository",
+        id: "jive-sh/example",
+        system: "github",
+        parts: { organization: "jive-sh", name: "example" },
+        immutableId: codeRepositoryId,
       },
     });
   };
@@ -190,9 +198,9 @@ describe("packages.create, against a fake registry", () => {
         url: "https://www.npmjs.com/auth/cli/approve-1",
         rpId: "www.npmjs.com",
       };
-      expect(await ensure(packageName, "repo-1")).toEqual(passkeyApproval);
+      expect(await ensure(packageName, "1001")).toEqual(passkeyApproval);
       // Not inProgress: the first call released its claim.
-      expect(await ensure(packageName, "repo-1")).toEqual(passkeyApproval);
+      expect(await ensure(packageName, "1001")).toEqual(passkeyApproval);
       expect(registry.publishes.has(packageName)).toBe(false);
     },
     TIMEOUT,
@@ -203,7 +211,7 @@ describe("packages.create, against a fake registry", () => {
     async () => {
       const packageName = "@jive-sh/ensure-answered";
       registry.securityKeyRequired = false;
-      expect(await ensure(packageName, "repo-answered")).toEqual(ready(packageName));
+      expect(await ensure(packageName, "1002")).toEqual(ready(packageName));
       const document = bodyOf(Published, Option.getOrThrow(Option.fromUndefinedOr(registry.publishes.get(packageName))));
       expect(document["dist-tags"]).toEqual({ latest: "0.0.0" });
       expect(document.access).toBe("public");
@@ -235,10 +243,10 @@ describe("packages.create, against a fake registry", () => {
       const packageName = "ensure-ready";
       publishedThrough(packageName, "trust-ready");
       const trustRequests = registry.trustRequests.length;
-      expect(await ensure(packageName, "repo-1")).toEqual(ready(packageName));
+      expect(await ensure(packageName, "1001")).toEqual(ready(packageName));
       const instanceId = await run("resource:instanceId", { packageName });
       expect(instanceId).toBeString();
-      expect(await ensure(packageName, "repo-1")).toEqual(ready(packageName));
+      expect(await ensure(packageName, "1001")).toEqual(ready(packageName));
       expect(await run("resource:instanceId", { packageName })).toBe(instanceId);
       expect(registry.trustRequests).toHaveLength(trustRequests);
     },
@@ -248,7 +256,7 @@ describe("packages.create, against a fake registry", () => {
   test(
     "the package is bound to the code repository that provisioned it; another is refused before npm is asked",
     async () => {
-      expect(await ensure("ensure-ready", "repo-2")).toEqual({ status: "refused", reason: "ensure-ready is provisioned for another code repository" });
+      expect(await ensure("ensure-ready", "1003")).toEqual({ status: "refused", reason: "ensure-ready is provisioned for another code repository" });
     },
     TIMEOUT,
   );
@@ -257,24 +265,24 @@ describe("packages.create, against a fake registry", () => {
     "the packages of the code repositories asked for are listed, each once, and no other repository's",
     async () => {
       for (const { packageName, codeRepositoryId } of [
-        { packageName: "list-first", codeRepositoryId: "list-repo-1" },
-        { packageName: "list-second", codeRepositoryId: "list-repo-1" },
-        { packageName: "list-third", codeRepositoryId: "list-repo-2" },
-        { packageName: "list-elsewhere", codeRepositoryId: "list-repo-3" },
+        { packageName: "list-first", codeRepositoryId: "2001" },
+        { packageName: "list-second", codeRepositoryId: "2001" },
+        { packageName: "list-third", codeRepositoryId: "2002" },
+        { packageName: "list-elsewhere", codeRepositoryId: "2003" },
       ]) {
         publishedThrough(packageName, `trust-${packageName}`);
         expect(await ensure(packageName, codeRepositoryId)).toEqual(ready(packageName));
       }
       const listed = await run("resource:packagesOfCodeRepositories", {
-        codeRepositoryIds: ["list-repo-1", "list-repo-2", "list-repo-1", "list-repo-unknown"],
+        codeRepositoryIds: ["2001", "2002", "2001", "2099"],
       });
       const packages = Schema.decodeUnknownSync(
         Schema.Array(Schema.Struct({ packageName: Schema.String, codeRepositoryId: Schema.String, lastProvisionedAt: Schema.Number })),
       )(listed);
       expect([...packages].sort((left, right) => left.packageName.localeCompare(right.packageName))).toEqual([
-        { packageName: "list-first", codeRepositoryId: "list-repo-1", lastProvisionedAt: expect.any(Number) },
-        { packageName: "list-second", codeRepositoryId: "list-repo-1", lastProvisionedAt: expect.any(Number) },
-        { packageName: "list-third", codeRepositoryId: "list-repo-2", lastProvisionedAt: expect.any(Number) },
+        { packageName: "list-first", codeRepositoryId: "2001", lastProvisionedAt: expect.any(Number) },
+        { packageName: "list-second", codeRepositoryId: "2001", lastProvisionedAt: expect.any(Number) },
+        { packageName: "list-third", codeRepositoryId: "2002", lastProvisionedAt: expect.any(Number) },
       ]);
       expect(await run("resource:packagesOfCodeRepositories", { codeRepositoryIds: [] })).toEqual([]);
     },
@@ -284,7 +292,7 @@ describe("packages.create, against a fake registry", () => {
   test(
     "a package another npm account maintains is refused",
     async () => {
-      expect(await ensure(SOMEONE_ELSES, "repo-1")).toEqual({
+      expect(await ensure(SOMEONE_ELSES, "1001")).toEqual({
         status: "refused",
         reason: `${SOMEONE_ELSES} exists on npm and the organization's npm account does not maintain it`,
       });
@@ -296,14 +304,14 @@ describe("packages.create, against a fake registry", () => {
     "an unvalidated publisher Jive has no record of registering may have expired, so it is replaced: npm's page for the removal",
     async () => {
       maintainedWithPublisher("ensure-stale", "trust-stale");
-      expect(await ensure("ensure-stale", "repo-1")).toMatchObject({
+      expect(await ensure("ensure-stale", "1001")).toMatchObject({
         status: "passkeyApproval",
         rpId: "www.npmjs.com",
         reason: expect.stringContaining("remove trusted publisher trust-stale from ensure-stale"),
       });
       registry.securityKeyRequired = false;
       try {
-        expect(await ensure("ensure-stale", "repo-1")).toEqual(ready("ensure-stale"));
+        expect(await ensure("ensure-stale", "1001")).toEqual(ready("ensure-stale"));
         expect(registry.deletes).toContain("trust-stale");
         expect(trustOf("ensure-stale").map(({ id }) => id)).toEqual([expect.not.stringContaining("trust-stale")]);
       } finally {
@@ -318,42 +326,74 @@ describe("packages.create, against a fake registry", () => {
     async () => {
       const claim = { packageName: "ensure-ready", holder: "another-job" };
       expect(await run("resource:claim", { ...claim, expiresInMs: TIMEOUT })).toBe(true);
-      expect(await ensure("ensure-ready", "repo-1")).toEqual({ status: "inProgress", retryAfterSeconds: 10 });
+      expect(await ensure("ensure-ready", "1001")).toEqual({ status: "inProgress", retryAfterSeconds: 10 });
       await run("resource:release", claim);
-      expect(await ensure("ensure-ready", "repo-1")).toEqual(ready("ensure-ready"));
+      expect(await ensure("ensure-ready", "1001")).toEqual(ready("ensure-ready"));
     },
     TIMEOUT,
   );
 
   test(
-    "packages.setup provisions a package in Convex's runtime for organization:deploy-setup:<uuid> and binds it to repository.immutableId",
+    "packages.setup refuses repository holders, and packages.create and publisher updates are refused in Convex's runtime",
     async () => {
       const packageName = "@jive-sh/setup-runtime";
-      const holder = "organization:deploy-setup:550e8400-e29b-41d4-a716-446655440000";
+      const repoHolder = "repository:9001";
       await run("connection:allow", {
         organization: ORGANIZATION,
         connection,
-        holder,
-        grants: [{ resourceType: "package", instance: packageName, permission: "administer" }],
+        holder: repoHolder,
+        grants: [
+          { resourceType: "package", instance: packageName, permission: "publish" },
+          { resourceType: "package", instance: packageName, permission: "administer" },
+        ],
       });
+      const repository = {
+        provider: "git-host",
+        resourceType: "repository",
+        id: "jive-sh/example",
+        system: "github",
+        parts: { organization: "jive-sh", name: "example" },
+        immutableId: "9001",
+      };
+      expect(
+        await run("packages:setup", {
+          connection,
+          caller: { organization: ORGANIZATION, holder: repoHolder },
+          id: packageName,
+          repository,
+        }),
+      ).toEqual({ status: "refused", reason: "only the organization's deploy setup may set up a package" });
+      expect(
+        await run("packages:create", {
+          connection,
+          caller: { organization: ORGANIZATION, holder: repoHolder },
+          spec: {
+            name: packageName,
+            access: "public",
+            publishers: [{ repository: { owner: "jive-sh", name: "example" }, workflowFile: "pipeline.yml", environment: "latest" }],
+          },
+        }),
+      ).toEqual({ status: "refused", reason: "npm packages and trusted publishers are configured only through packages.setup" });
       registry.securityKeyRequired = false;
       try {
+        expect(await ensure(packageName, "9001")).toEqual(ready(packageName));
+        expect(await run("resource:packagesOfCodeRepositories", { codeRepositoryIds: ["9001"] })).toMatchObject([{ packageName, codeRepositoryId: "9001" }]);
         expect(
-          await run("packages:setup", {
+          await run("packages:update", {
             connection,
-            caller: { organization: ORGANIZATION, holder },
+            caller: { organization: ORGANIZATION, holder: repoHolder },
             id: packageName,
-            repository: {
-              provider: "git-host",
-              resourceType: "repository",
-              id: "jive-sh/example",
-              system: "github",
-              parts: { organization: "jive-sh", name: "example" },
-              immutableId: "9001",
-            },
+            changes: { publishers: [{ repository: { owner: "jive-sh", name: "example" }, workflowFile: "pipeline.yml", environment: "latest" }] },
+          }),
+        ).toEqual({ status: "refused", reason: "trusted publishers are configured only through packages.setup" });
+        expect(
+          await run("packages:update", {
+            connection,
+            caller: { organization: ORGANIZATION, holder: repoHolder },
+            id: packageName,
+            changes: { access: "restricted" },
           }),
         ).toEqual(ready(packageName));
-        expect(await run("resource:packagesOfCodeRepositories", { codeRepositoryIds: ["9001"] })).toMatchObject([{ packageName, codeRepositoryId: "9001" }]);
       } finally {
         registry.securityKeyRequired = true;
       }

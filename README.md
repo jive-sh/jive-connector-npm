@@ -71,35 +71,20 @@ The connector's identity declares `passkeySites: ["www.npmjs.com"]`. The organiz
 
 `passkeyReference.note({ organization, passkeyId })` stores which credential the passkey is, for an approval a person has to give.
 
-Use `connection.allow` to assign grants to a verified holder such as `repository:<id>` or `organization:deploy-setup:<uuid>`. A grant names a resource type, resource instance, and permission. Creation and reads use the `package` grant with `publish` permission. Deploy-time setup, updates, and removal use `administer`. npm exposes no immutable resource ID, so a grant requiring one fails closed.
+Use `connection.allow` to assign grants to a verified holder such as `repository:<id>` or `organization:deploy-setup:<uuid>`. A grant names a resource type, resource instance, and permission. Reads and publishing use the `package` grant with `publish` permission. Deploy-time setup (`packages.setup`), updates, and removal use `administer`. npm exposes no immutable resource ID, so a grant requiring one fails closed.
 
 A Jive workflow declares a named `package` and the permissions it needs. Its organization binds the name to a package on its own npm connector. Publishing from CI separately requires a verified repository job and a trusted publisher for that package.
 
 ## Provision a package
 
-Call `packages.create` with the repository’s verified caller and the package name, access, and publisher. For a Jive pipeline, the trusted publisher names the GitHub repository, the caller’s `pipeline.yml`, and its deploy environment.
+Packages and trusted publishers are provisioned only through organization deploy-time setup (`packages.setup`) or the owner-approved `trustSetup` flow. Caller-supplied trusted publishers are never accepted:
 
-```ts
-const answer = await ctx.runAction(components.packageRegistryNpm.packages.create, {
-  connection,
-  caller: { organization, holder: `repository:${repositoryId}` },
-  spec: {
-    name: "@example/site",
-    access: "public",
-    publishers: [{
-      repository: { owner: "example", name: "site" },
-      workflowFile: "pipeline.yml",
-      environment: "latest",
-    }],
-  },
-});
-```
-
-The component checks that the connected account maintains an existing package, then reserves the package for the repository before any registry write. It publishes a `0.0.0` placeholder when the package is missing. If npm accepts a publisher but the worker loses its claim, the reservation stays with the repository and a retry reconciles the publisher from npm. Only a completed provisioning is listed as ready for publishing. A concurrent call returns `inProgress` while another worker holds the claim.
+- `packages.create` is always refused. No caller holding a `publish` or `administer` grant can create a package or register caller-supplied trusted publishers through `packages.create`.
+- `packages.update` refuses any call that supplies `changes.publishers`. Non-publisher updates (such as changing `changes.access`) remain available to the bound `repository:<immutableId>` caller holding an `administer` grant.
 
 ### Deploy-time `packages.setup`
 
-When an organization wires a `package-registry.package` resource to a `git-host.repository` resource during organization deploy, it calls `packages.setup` instead of `packages.create`:
+When an organization wires a `package-registry.package` resource to a `git-host.repository` resource during organization deploy, it calls `packages.setup`:
 
 ```ts
 const answer = await ctx.runAction(components.packageRegistryNpm.packages.setup, {
@@ -117,16 +102,16 @@ const answer = await ctx.runAction(components.packageRegistryNpm.packages.setup,
 });
 ```
 
-`packages.setup` requires the `administer` grant on the package and fails closed on pinned (`immutableId`) grants just like every other package call. It accepts only `organization:deploy-setup:<uuid>` or `repository:<immutableId>` matching the linked repository's lasting numeric GitHub repository ID (`immutableId`). `packages.create` stays restricted to `repository:<id>` callers and continues to refuse `organization:deploy-setup:<uuid>`.
+`packages.setup` requires the `administer` grant on the package and fails closed on pinned (`immutableId`) grants just like every other package call. It accepts **only** `organization:deploy-setup:<uuid>` and refuses `repository:<id>`, `person:*`, `workflow:*`, and every other holder.
 
 `repository` must identify a GitHub `git-host` `repository` (`system`, when provided, must be `"github"`; `id` must be `<owner>/<name>`; `parts`, when provided, must carry matching `organization` and `name`; and `immutableId` must be a 1–20 digit numeric ID). Optional `access`, `workflowFile`, and `environment` default to `"public"`, `"pipeline.yml"`, and `"latest"`.
 
-`packages.setup` uses the same claim, reservation, placeholder, trusted-publisher, and passkey-approval mechanics as `packages.create`:
+The component checks that the connected account maintains an existing package, then reserves the package for the repository before any registry write. It publishes a `0.0.0` placeholder when the package is missing. If npm accepts a publisher but the worker loses its claim, the reservation stays with the repository and a retry reconciles the publisher from npm. Only a completed provisioning is listed as ready for publishing. A concurrent call returns `inProgress` while another worker holds the claim:
 - a package already bound to or reserved for a different `codeRepositoryId` is refused without contacting npm;
 - a package already bound to the same `codeRepositoryId` succeeds idempotently on repeat deploys and registers trusted publishing for a renamed `<owner>/<name>` while preserving the lasting `codeRepositoryId`;
-- a new package is bound to `codeRepositoryId = repository.immutableId` so subsequent `connection.issue`, `packages.get`, `packages.update`, and `packages.remove` calls from `repository:<immutableId>` work seamlessly while other repositories remain refused.
+- a new package is bound to `codeRepositoryId = repository.immutableId` so subsequent `connection.issue`, `packages.get`, `packages.update` (for non-publisher changes), and `packages.remove` calls from `repository:<immutableId>` work seamlessly while other repositories remain refused.
 
-A package whose publisher `trustSetup` already verified is ready without any call to npm. Any other package needs npm's trusted-publisher calls, and npm refuses those for a [granular access token that bypasses two-factor authentication](https://docs.npmjs.com/cli/v11/commands/npm-trust/#prerequisites), the kind of long-lived token a CI publishes with. A connection holding such a token therefore can't provision that package: npm answers 403, and `create` answers `refused`, naming that token and the owner's trusted publishing setup as the way through.
+A package whose publisher `trustSetup` already verified is ready without any call to npm. Any other package needs npm's trusted-publisher calls, and npm refuses those for a [granular access token that bypasses two-factor authentication](https://docs.npmjs.com/cli/v11/commands/npm-trust/#prerequisites), the kind of long-lived token a CI publishes with. A connection holding such a token therefore can't provision that package: npm answers 403, and `packages.setup` answers `refused`, naming that token and the owner's trusted publishing setup as the way through.
 
 The component keeps a publisher that has published or one it registered within the past 47 hours. It replaces an older unvalidated publisher because npm expires configurations after two days without a first publish. The app derives the publisher repository, workflow, and environment from verified context. Scope listings require an account holder with a grant. The app must restrict that call to organization administrators.
 
