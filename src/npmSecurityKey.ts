@@ -1,8 +1,12 @@
-import { Array as Arr, Option, Record, Schema, pipe } from "effect";
+import { Option, Record, Schema, pipe } from "effect";
+import { Base64Url } from "effect/encoding";
+import { passkeySiteUrl, type OrganizationPasskeyAssertion } from "jive-abstract-connector";
 
 /**
  * npm's own security-key page (`auth/webauthn-login` in the www.npmjs.com client) posts this assertion. The connector
- * builds it and asks the installing organization server to sign it. It never holds the organization's private key.
+ * parses npm's page, asks `buildOrganizationPasskeyAssertion` (in `jive-abstract-connector`) to build and sign the
+ * WebAuthn assertion through the installing organization server, and submits npm's form. It never holds the
+ * organization's private key.
  *
  * The page's script reads `window.__context__` (`headerName`, `hash`, `context`). "Use security key" calls
  * `navigator.credentials.get` and `submit`s JSON, `content-type: application/json`, with `x-requested-with`,
@@ -20,17 +24,16 @@ const PAGE_BYTES = 2_000_000;
  */
 export const isNpmAccountName = (account: string): boolean => /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(account);
 
+/** The path segments of npm's TFA / security-key settings page for `account`, or none when `account` is invalid. */
+export const npmTfaSettingsPathSegments = (account: string): Option.Option<ReadonlyArray<string>> =>
+  isNpmAccountName(account) ? Option.some(["settings", account, "tfa"]) : Option.none();
+
 /**
  * Derives the validated npm TFA / security-key settings URL (`https://www.npmjs.com/settings/<account>/tfa`)
  * for a connected npm account, or none when `account` is not a valid npm username.
  */
-export const npmTfaSettingsUrl = (account: string): Option.Option<string> => {
-  if (!isNpmAccountName(account)) return Option.none();
-  const encoded = encodeURIComponent(account);
-  const url = new URL(`https://${NPM_RP_ID}/settings/${encoded}/tfa`);
-  const isSettingsPage = url.origin === `https://${NPM_RP_ID}` && url.pathname === `/settings/${encoded}/tfa` && url.search === "" && url.hash === "";
-  return isSettingsPage ? Option.some(url.href) : Option.none();
-};
+export const npmTfaSettingsUrl = (account: string): Option.Option<string> =>
+  Option.flatMap(npmTfaSettingsPathSegments(account), (pathSegments) => passkeySiteUrl({ rpId: NPM_RP_ID, pathSegments }));
 
 /** Clear v1 onboarding instructions for registering the organization passkey via Jive's native OS Passkey Provider. */
 export const npmPasskeySetupInstructions = (organization: string): string => `Click Add Security Key and choose Jive (${organization})`;
@@ -57,14 +60,14 @@ export const npmPasskeySetupOf = (input: { readonly account: string; readonly or
   }));
 };
 
-export interface NpmSecurityKeySign {
-  readonly credentialId: string;
-  /** 64-byte raw IEEE P1363 P-256 ECDSA signature (`r || s`), encoded to ASN.1 DER before posting. */
-  readonly signature: Uint8Array;
+export interface NpmSecurityKeyChallenge {
+  readonly rpId: string;
+  readonly origin: string;
+  readonly challenge: Uint8Array;
 }
 
-/** Signs `signedBytes` (`authenticatorData || sha256(clientDataJSON)`). ECDSA then hashes those bytes once more. */
-export type NpmSecurityKeySigner = (signedBytes: Uint8Array) => Promise<NpmSecurityKeySign>;
+/** Builds a signed WebAuthn assertion for npm's security-key ceremony (`buildOrganizationPasskeyAssertion`). */
+export type NpmSecurityKeySigner = (request: NpmSecurityKeyChallenge) => Promise<OrganizationPasskeyAssertion>;
 
 export type NpmSecurityKeyResult = { readonly status: "submitted" } | { readonly status: "unavailable"; readonly reason: string };
 
@@ -110,51 +113,6 @@ interface Ceremony {
 
 const unavailable = (reason: string): NpmSecurityKeyResult => ({ status: "unavailable", reason });
 
-const bytesOf = (value: string): Uint8Array => new TextEncoder().encode(value);
-
-const concat = (parts: ReadonlyArray<Uint8Array>): Uint8Array => {
-  const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
-  let offset = 0;
-  for (const part of parts) {
-    out.set(part, offset);
-    offset += part.length;
-  }
-  return out;
-};
-
-const sha256 = async (bytes: Uint8Array): Promise<Uint8Array<ArrayBuffer>> => {
-  // A fresh ArrayBuffer: digest rejects a view whose buffer is only ArrayBufferLike.
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  return new Uint8Array(await crypto.subtle.digest("SHA-256", copy));
-};
-
-const encodeDerInteger = (bytes: Uint8Array): Uint8Array => {
-  const firstSet = bytes.findIndex((byte) => byte !== 0);
-  // Zero is one byte. A first byte of 0x80 or more would read as a negative number, so a zero goes in front.
-  const trimmed = bytes.subarray(firstSet === -1 ? bytes.length - 1 : firstSet);
-  const content = Option.exists(Arr.head([...trimmed]), (first) => first >= 0x80) ? [0x00, ...trimmed] : [...trimmed];
-  return Uint8Array.from([0x02, content.length, ...content]);
-};
-
-/**
- * Converts a 64-byte raw IEEE P1363 P-256 ECDSA signature (`r || s`, as returned by WebCrypto `crypto.subtle.sign`
- * and the organization's server) into canonical ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }` per W3C WebAuthn §6.5.1.
- */
-export const rawEcdsaToDer = (raw: Uint8Array): Uint8Array => {
-  if (raw.byteLength !== 64) {
-    throw new Error(`Expected 64-byte raw P-256 ECDSA signature, got ${raw.byteLength} bytes`);
-  }
-  const r = encodeDerInteger(raw.subarray(0, 32));
-  const s = encodeDerInteger(raw.subarray(32, 64));
-  const out = new Uint8Array(2 + r.byteLength + s.byteLength);
-  out[0] = 0x30;
-  out[1] = r.byteLength + s.byteLength;
-  out.set(r, 2);
-  out.set(s, 2 + r.byteLength);
-  return out;
-};
-
 const splitSetCookieHeader = (header: string): ReadonlyArray<string> => header.split(/,(?=\s*[^=;\s,]+=)/);
 
 const extractCookieHeader = (headers: Headers): Option.Option<string> => {
@@ -173,26 +131,13 @@ const extractCookieHeader = (headers: Headers): Option.Option<string> => {
   return cookies.size === 0 ? Option.none() : Option.some([...cookies.values()].join("; "));
 };
 
-export const toBase64Url = (bytes: Uint8Array): string => {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
-};
+const decodeChallenge = (value: string): Option.Option<Uint8Array> =>
+  /^[A-Za-z0-9_-]{1,4096}$/.test(value)
+    ? Option.filter(Option.getSuccess(Base64Url.decode(value)), ({ length }) => length >= 16 && length <= 128)
+    : Option.none();
 
-/** The bytes, or none when the text is no base64url or is longer than anything npm's page holds. */
-export const bytesOfBase64Url = (value: string): Option.Option<Uint8Array> => {
-  if (!/^[A-Za-z0-9_-]+$/.test(value) || value.length > 4096) return Option.none();
-  const base64 = value.replaceAll("-", "+").replaceAll("_", "/");
-  const maybeBinary = Option.liftThrowable(atob)(base64 + "=".repeat((4 - (base64.length % 4)) % 4));
-  return Option.map(maybeBinary, (binary) => Uint8Array.from(binary, (character) => character.charCodeAt(0)));
-};
-
-/** A page this connector may answer: npm's site, or a loopback fixture. */
-const allowedPage = (url: URL): boolean => {
-  if (url.username !== "" || url.password !== "" || url.hash !== "") return false;
-  if (url.protocol === "https:" && url.hostname === NPM_RP_ID) return true;
-  return url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost");
-};
+/** A page this connector may answer: npm's own https site, with no user, password or fragment. */
+const allowedPage = (url: URL): boolean => url.origin === `https://${NPM_RP_ID}` && url.username === "" && url.password === "" && url.hash === "";
 
 /** The text of the object that starts at `start`, or none when none does or it never ends. */
 const jsonObjectAt = (source: string, start: number): Option.Option<string> => {
@@ -244,8 +189,7 @@ const ceremonyIn = (html: string): Option.Option<Ceremony> =>
     Option.flatMap(Schema.decodeUnknownOption(PageContext)),
     Option.flatMap(({ headerName, hash, context }) => {
       const { publicKeyCredentialRequestOptions: request, action, csrftoken, originalUrl } = context;
-      const maybeChallenge = Option.filter(bytesOfBase64Url(request.challenge), ({ length }) => length >= 16 && length <= 128);
-      return Option.map(maybeChallenge, (challenge) => ({
+      return Option.map(decodeChallenge(request.challenge), (challenge) => ({
         headerName,
         hash,
         challenge,
@@ -315,34 +259,25 @@ export const approveNpmSecurityKey = async (input: {
   const maybeCeremony = ceremonyIn(html);
   if (Option.isNone(maybeCeremony)) return unavailable("npm's security-key page has no WebAuthn ceremony");
   const ceremony = maybeCeremony.value;
+  if (!URL.canParse(ceremony.action, page)) return unavailable("npm's security-key form posts somewhere other than its page");
+  const action = new URL(ceremony.action, page);
+  if (action.origin !== page.origin || action.username !== "" || action.password !== "" || action.hash !== "") {
+    return unavailable("npm's security-key form posts somewhere other than its page");
+  }
   const rpId = Option.getOrElse(ceremony.maybeRpId, () => page.hostname);
   try {
-    const clientDataJSON = bytesOf(
-      JSON.stringify({
-        type: "webauthn.get",
-        challenge: toBase64Url(ceremony.challenge),
-        origin: page.origin,
-        crossOrigin: false,
-      }),
-    );
-    const authenticatorData = concat([await sha256(bytesOf(rpId)), new Uint8Array([0x05, 0, 0, 0, 0])]);
-    const signed = await input.sign(concat([authenticatorData, await sha256(clientDataJSON)]));
+    const signed = await input.sign({ rpId, origin: page.origin, challenge: ceremony.challenge });
     if (Option.exists(ceremony.maybeAllowed, (allowed) => !allowed.includes(signed.credentialId))) {
       return unavailable("npm asked for a different security key");
     }
-    const action = new URL(ceremony.action, page);
-    if (action.origin !== page.origin || action.username !== "" || action.password !== "" || action.hash !== "") {
-      return unavailable("npm's security-key form posts somewhere other than its page");
-    }
-    const derSignature = rawEcdsaToDer(signed.signature);
     const assertion = {
       type: "public-key",
       id: signed.credentialId,
       rawId: signed.credentialId,
       response: encodeResponse({
-        clientDataJSON: toBase64Url(clientDataJSON),
-        authenticatorData: toBase64Url(authenticatorData),
-        signature: toBase64Url(derSignature),
+        clientDataJSON: Base64Url.encode(signed.clientDataJSON),
+        authenticatorData: Base64Url.encode(signed.authenticatorData),
+        signature: Base64Url.encode(signed.signature),
         userHandle: Option.none(),
       }),
       clientExtensionResults: {},

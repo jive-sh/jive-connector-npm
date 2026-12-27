@@ -384,8 +384,13 @@ describe("npm's security-key page", () => {
     const posted: Array<string> = [];
     const page = `<script>window.__context__ = {"headerName":"x-h","hash":"m","context":{"publicKeyCredentialRequestOptions":{"challenge":"AAAAAAAAAAAAAAAAAAAAAA"${request}},"csrftoken":"c","action":"/post"${context}}}</script>`;
     const result = await approveNpmSecurityKey({
-      pageUrl: "http://127.0.0.1:1/auth",
-      sign: async () => ({ credentialId: "key", signature }),
+      pageUrl: "https://www.npmjs.com/auth",
+      sign: async () => ({
+        credentialId: "key",
+        clientDataJSON: new Uint8Array([1]),
+        authenticatorData: new Uint8Array([2]),
+        signature,
+      }),
       fetch: npmSite(
         () => text(page),
         (form) => {

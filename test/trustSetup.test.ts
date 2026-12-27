@@ -12,7 +12,7 @@ import type { TrustSetupReply, TrustTarget } from "../src/component/trustState";
 import { NPM_RP_ID } from "../src/npmSecurityKey";
 import { connectionKey, NO_END, withEnvironment } from "./environment";
 import { at, bearerOf, bodyOf, empty, headerOf, json, segmentsOf } from "./json";
-import { Approvals, makePasskey, type Passkey } from "./passkey";
+import { Approvals, makePasskey, withNpmSite, type Passkey } from "./passkey";
 
 const ACCOUNT = "fixture-maintainer";
 const ORGANIZATION = "fixture-org";
@@ -364,40 +364,42 @@ test("trustSetup automatically approves npm 2FA via the internal org signer hand
   });
   const identity = { connection, organization: ORGANIZATION, owner: "jive-owner", firstRelease: true };
   try {
-    await withEnvironment({ CONNECTION_KEY: connectionKey(2), NPM_REGISTRY_URL: server.url.origin }, async () => {
-      const signer = await t.action(makeFunctionReference<"action", Record<string, never>, string>("keys:handle"), {});
-      await t.mutation(makeFunctionReference<"mutation">("connection:configurePasskeySigner"), {
-        organization: ORGANIZATION,
-        signer,
-        key: "npm-connector-key",
-      });
-      const begun = await startWaiting({ ...identity, targets: [target] });
-      const request = { ...identity, requestId: begun.requestId, permitted: [target] };
-      const statuses: Array<string> = [];
-      let reply: TrustSetupReply = begun;
-      for (let step = 0; step < 10 && reply.status !== "done" && reply.status !== "refused"; step += 1) {
-        elapsed += 6_000;
-        reply = await poll(request);
-        statuses.push(reply.status);
-      }
-      expect(reply).toEqual({ status: "done" });
-      // Never waiting: the organization's passkey answered each of npm's pages.
-      expect(statuses).not.toContain("waiting");
-      expect(passkey.asked.map(({ rpId }) => rpId)).toEqual([NPM_RP_ID, NPM_RP_ID]);
-      expect(published).toBe(true);
-      expect(configured.get("auto-trusted")).toMatchObject(publisherOf("auto-trusted"));
-      // npm approving a page the passkey answered proves this account's setup step.
-      const accounts: ReadonlyArray<unknown> = await t.query(makeFunctionReference<"query">("connection:forOrganization"), { organization: ORGANIZATION });
-      expect(Arr.head(accounts)).toEqual(
-        Option.some(
-          expect.objectContaining({
-            connection,
-            status: { _tag: "Connected" },
-            setup: [expect.objectContaining({ step: "passkey", completedAt: expect.any(Number) })],
-          }),
-        ),
-      );
-    });
+    await withNpmSite(server.url.origin, () =>
+      withEnvironment({ CONNECTION_KEY: connectionKey(2), NPM_REGISTRY_URL: server.url.origin }, async () => {
+        const signer = await t.action(makeFunctionReference<"action", Record<string, never>, string>("keys:handle"), {});
+        await t.mutation(makeFunctionReference<"mutation">("connection:configurePasskeySigner"), {
+          organization: ORGANIZATION,
+          signer,
+          key: "npm-connector-key",
+        });
+        const begun = await startWaiting({ ...identity, targets: [target] });
+        const request = { ...identity, requestId: begun.requestId, permitted: [target] };
+        const statuses: Array<string> = [];
+        let reply: TrustSetupReply = begun;
+        for (let step = 0; step < 10 && reply.status !== "done" && reply.status !== "refused"; step += 1) {
+          elapsed += 6_000;
+          reply = await poll(request);
+          statuses.push(reply.status);
+        }
+        expect(reply).toEqual({ status: "done" });
+        // Never waiting: the organization's passkey answered each of npm's pages.
+        expect(statuses).not.toContain("waiting");
+        expect(passkey.asked.map(({ rpId }) => rpId)).toEqual([NPM_RP_ID, NPM_RP_ID]);
+        expect(published).toBe(true);
+        expect(configured.get("auto-trusted")).toMatchObject(publisherOf("auto-trusted"));
+        // npm approving a page the passkey answered proves this account's setup step.
+        const accounts: ReadonlyArray<unknown> = await t.query(makeFunctionReference<"query">("connection:forOrganization"), { organization: ORGANIZATION });
+        expect(Arr.head(accounts)).toEqual(
+          Option.some(
+            expect.objectContaining({
+              connection,
+              status: { _tag: "Connected" },
+              setup: [expect.objectContaining({ step: "passkey", completedAt: expect.any(Number) })],
+            }),
+          ),
+        );
+      }),
+    );
   } finally {
     await server.stop(true);
   }

@@ -16,7 +16,7 @@ import schema from "../src/component/schema";
 import { NPM_RP_ID } from "../src/npmSecurityKey";
 import { connectionKey, NO_END, withEnvironment } from "./environment";
 import { at, bearerOf, between, bodyOf, empty, headerOf, json, segmentsOf } from "./json";
-import { Approvals, makePasskey } from "./passkey";
+import { Approvals, makePasskey, withNpmSite } from "./passkey";
 
 /**
  * The component's functions on an in-memory Convex, behind `defineConnector`'s own grant check, against a fake of npm's
@@ -675,21 +675,23 @@ describe("provisioning", () => {
       },
     });
     try {
-      await withEnvironment({ NPM_REGISTRY_URL: autoServer.url.origin }, async () => {
-        t = convexTest(schema, { ...modules, "/convex/keys.ts": async () => passkey.functions });
-        const id = await connect();
-        await allow(id, DEPLOY_SETUP_HOLDER, [everyPackage("administer")]);
-        await write("connection:configurePasskeySigner", { organization: ORGANIZATION, signer: await run("keys:handle", {}), key: "npm-connector-key" });
-        expect((await accounts()).map(({ status }) => status)).toEqual([{ _tag: "SetupIncomplete", missing: ["passkey"] }]);
-        expect(await provision({ connection: id, repository: SITE, name: "@acme/auto" })).toMatchObject({
-          status: "ready",
-          resource: { id: "@acme/auto", publishers: [{ status: "unvalidated" }] },
-        });
-        expect(passkey.asked.map(({ rpId }) => rpId)).toEqual([NPM_RP_ID, NPM_RP_ID]);
-        expect(otpSeen).toEqual(["PUT /@acme%2fauto otp-auth-1", "POST /-/package/@acme%2fauto/trust otp-auth-2"]);
-        expect(Option.map(maybePackage, ({ trust }) => trust.length)).toEqual(Option.some(1));
-        expect((await accounts()).map(({ status }) => status)).toEqual([{ _tag: "Connected" }]);
-      });
+      await withNpmSite(autoServer.url.origin, () =>
+        withEnvironment({ NPM_REGISTRY_URL: autoServer.url.origin }, async () => {
+          t = convexTest(schema, { ...modules, "/convex/keys.ts": async () => passkey.functions });
+          const id = await connect();
+          await allow(id, DEPLOY_SETUP_HOLDER, [everyPackage("administer")]);
+          await write("connection:configurePasskeySigner", { organization: ORGANIZATION, signer: await run("keys:handle", {}), key: "npm-connector-key" });
+          expect((await accounts()).map(({ status }) => status)).toEqual([{ _tag: "SetupIncomplete", missing: ["passkey"] }]);
+          expect(await provision({ connection: id, repository: SITE, name: "@acme/auto" })).toMatchObject({
+            status: "ready",
+            resource: { id: "@acme/auto", publishers: [{ status: "unvalidated" }] },
+          });
+          expect(passkey.asked.map(({ rpId }) => rpId)).toEqual([NPM_RP_ID, NPM_RP_ID]);
+          expect(otpSeen).toEqual(["PUT /@acme%2fauto otp-auth-1", "POST /-/package/@acme%2fauto/trust otp-auth-2"]);
+          expect(Option.map(maybePackage, ({ trust }) => trust.length)).toEqual(Option.some(1));
+          expect((await accounts()).map(({ status }) => status)).toEqual([{ _tag: "Connected" }]);
+        }),
+      );
     } finally {
       await autoServer.stop(true);
     }

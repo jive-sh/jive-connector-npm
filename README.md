@@ -67,7 +67,7 @@ npm asks for a security key before a guarded write. The organization's passkey c
 
 The step stays incomplete, with a reason, when npm lists other keys for the account, doesn't confirm the key, doesn't ask for one, or shows a bot check, and when the account may write to no package yet. A real guarded write that npm approves with the passkey completes the step too.
 
-The connector's identity declares `passkeySites: ["www.npmjs.com"]`. The organization's server signs for that site and no other when this connector asks.
+The connector's identity declares `passkeySites: ["www.npmjs.com"]`. The organization's server signs for that site and no other when this connector asks. The setup step, same-origin settings URL, and WebAuthn assertion construction come from `jive-abstract-connector`'s `organizationPasskeyStep`, `passkeySiteUrl`, and `buildOrganizationPasskeyAssertion`.
 
 `passkeyReference.note({ organization, passkeyId })` stores which credential the passkey is, for an approval a person has to give.
 

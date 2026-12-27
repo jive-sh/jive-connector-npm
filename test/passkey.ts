@@ -2,13 +2,14 @@ import { verify } from "node:crypto";
 import { actionGeneric, createFunctionHandle, makeFunctionReference } from "convex/server";
 import { v } from "convex/values";
 import { Option, Schema, pipe } from "effect";
-import { bytesOfBase64Url, NPM_RP_ID, toBase64Url } from "../src/npmSecurityKey";
+import { Base64Url } from "effect/encoding";
+import { NPM_RP_ID } from "../src/npmSecurityKey";
 import { between, bodyOf, empty, json } from "./json";
 
 /** npm's security-key page and the organization's passkey, which answers it. */
 
 const PAGE = { headerName: "x-spiferack", hash: "manifest-1", name: "auth/webauthn-login" };
-export const CHALLENGE = toBase64Url(Uint8Array.from({ length: 16 }, (_, index) => index + 1));
+export const CHALLENGE = Base64Url.encode(Uint8Array.from({ length: 16 }, (_, index) => index + 1));
 
 /** The page as npm serves it, its script given `context`. */
 export const pageWith = (context: Readonly<Record<string, unknown>>): string =>
@@ -41,7 +42,7 @@ export const Form = Schema.Struct({
   }),
 });
 
-export const bytesOf = (base64Url: string): Uint8Array<ArrayBuffer> => new Uint8Array(Option.getOrThrow(bytesOfBase64Url(base64Url)));
+export const bytesOf = (base64Url: string): Uint8Array<ArrayBuffer> => Uint8Array.from(Option.getOrThrow(Option.getSuccess(Base64Url.decode(base64Url))));
 
 const Init = Schema.Struct({
   method: Schema.OptionFromOptionalKey(Schema.String),
@@ -54,9 +55,38 @@ export const npmSite = (page: () => Response, posted: (form: Request) => Respons
   Object.assign(async (_url: unknown, init: unknown) => {
     const { method, headers, body } = Schema.decodeUnknownSync(Init)(init);
     return Option.contains(method, "POST")
-      ? posted(new Request("https://www.npmjs.com", { method: "POST", headers, body: Option.getOrElse(body, () => "") }))
+      ? posted(new Request(`https://${NPM_RP_ID}`, { method: "POST", headers, body: Option.getOrElse(body, () => "") }))
       : page();
   }, globalThis.fetch);
+
+/**
+ * Routes `https://www.npmjs.com` requests to a loopback test server (`targetOrigin`) while `run` executes,
+ * keeping every other off-machine host blocked by `this-machine-only.ts`.
+ */
+export async function withNpmSite<A>(targetOrigin: string, run: () => Promise<A>): Promise<A> {
+  const prior = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (...[input, ...init]: Parameters<typeof fetch>) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.origin === `https://${NPM_RP_ID}`) {
+      const target = new URL(`${url.pathname}${url.search}`, targetOrigin);
+      return await prior(input instanceof Request ? new Request(target, input) : target, ...init);
+    }
+    return await prior(input, ...init);
+  }, prior);
+  try {
+    return await run();
+  } finally {
+    globalThis.fetch = prior;
+  }
+}
+
+const ClientData = Schema.fromJsonString(
+  Schema.Struct({
+    type: Schema.Literal("webauthn.get"),
+    origin: Schema.Literal(`https://${NPM_RP_ID}`),
+    crossOrigin: Schema.Literal(false),
+  }),
+);
 
 /** A P-256 passkey made for the test, as the organization's server holds it. */
 export async function makePasskey(credentialId: string) {
@@ -66,8 +96,8 @@ export async function makePasskey(credentialId: string) {
   const asked: Array<{ readonly key: string; readonly rpId: string; readonly maybeCredentialId: Option.Option<string>; readonly byteLength: number }> = [];
   const sign = async (bytes: Uint8Array<ArrayBuffer>) => new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, privateKey, bytes));
   const verifies = (bytes: Uint8Array, signature: Uint8Array) => verify("sha256", bytes, { key, dsaEncoding: "der" }, signature);
-  /** `isRegistered` is false once the organization has no passkey for npm. */
-  const server = { isRegistered: true };
+  /** `isRegistered` is false once the organization has no passkey for npm. `maybeRawSignature` overrides returned signature bytes for fault tests. */
+  const server = { isRegistered: true, maybeRawSignature: Option.none<Uint8Array<ArrayBuffer>>() };
   return {
     credentialId,
     server,
@@ -76,11 +106,16 @@ export async function makePasskey(credentialId: string) {
     sign,
     /** Whether a DER signature is this key's over the bytes, as Node reads one. */
     verifies,
-    /** Whether the form npm's page posts holds this key's answer. */
+    /** Whether the form npm's page posts holds this key's answer for https://www.npmjs.com. */
     answers: async (form: string): Promise<boolean> => {
       const { id, response } = bodyOf(Form, form).webAuthnAssertion;
-      const clientHash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytesOf(response.clientDataJSON)));
-      return id === credentialId && verifies(Buffer.concat([bytesOf(response.authenticatorData), clientHash]), bytesOf(response.signature));
+      const clientData = bytesOf(response.clientDataJSON);
+      const authenticatorData = bytesOf(response.authenticatorData);
+      const rpIdHash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(NPM_RP_ID)));
+      const clientHash = new Uint8Array(await crypto.subtle.digest("SHA-256", clientData));
+      const hasRpIdHash = authenticatorData.byteLength === 37 && Buffer.from(authenticatorData.subarray(0, 32)).equals(rpIdHash);
+      const hasClientData = Option.isSome(Schema.decodeUnknownOption(ClientData)(new TextDecoder().decode(clientData)));
+      return id === credentialId && hasRpIdHash && hasClientData && verifies(Buffer.concat([authenticatorData, clientHash]), bytesOf(response.signature));
     },
     /** The functions of the organization's server, as a module of the test's Convex named `keys`. */
     functions: {
@@ -90,7 +125,10 @@ export async function makePasskey(credentialId: string) {
         handler: async (_ctx, args) => {
           asked.push({ key: args.key, rpId: args.rpId, maybeCredentialId: Option.fromUndefinedOr(args.credentialId), byteLength: args.signedBytes.byteLength });
           if (!server.isRegistered || args.rpId !== NPM_RP_ID) throw new Error("No passkey credential matches that relying party for this organization.");
-          return { credentialId, publicKeySpki, signature: (await sign(new Uint8Array(args.signedBytes))).buffer };
+          const signature = Option.isSome(server.maybeRawSignature)
+            ? server.maybeRawSignature.value.buffer
+            : (await sign(new Uint8Array(args.signedBytes))).buffer;
+          return { credentialId, publicKeySpki, signature };
         },
       }),
       handle: actionGeneric({ args: {}, handler: async () => await createFunctionHandle(makeFunctionReference<"action">("keys:sign")) }),
@@ -114,7 +152,7 @@ export class Approvals {
   /** npm's refusal of a write until its page is approved. */
   challenge(origin: string): Response {
     this.asked += 1;
-    return json({ authUrl: `${origin}/auth/cli/auth-${this.asked}`, doneUrl: `${origin}/-/v1/done?authId=auth-${this.asked}` }, 401);
+    return json({ authUrl: `https://${NPM_RP_ID}/auth/cli/auth-${this.asked}`, doneUrl: `${origin}/-/v1/done?authId=auth-${this.asked}` }, 401);
   }
 
   /** npm's page, its form's address and the address that says how it went, or none for any other request. */

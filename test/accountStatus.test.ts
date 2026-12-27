@@ -13,7 +13,7 @@ import { EVERY_RESOURCE_TYPE } from "../src/component/npm/credential";
 import { NPM_RP_ID } from "../src/npmSecurityKey";
 import { connectionKey } from "./environment";
 import { empty, json } from "./json";
-import { asking, html, makePasskey, pageWith, type Passkey } from "./passkey";
+import { asking, html, makePasskey, pageWith, withNpmSite, type Passkey } from "./passkey";
 
 /**
  * An npm account's status: which of npm's answers end a sign-in, and what proves the organization's passkey is one of
@@ -73,7 +73,7 @@ const serve = () =>
       if (pathname === "/-/whoami") return json({ username: "acme-bot" });
       if (pathname === "/-/user/acme-bot/package") return json(npm.packages);
       if (pathname === "/-/package/@acme%2fsite/trust") {
-        return npm.challenges ? json({ authUrl: `${origin}/auth/cli/1`, doneUrl: `${origin}/-/v1/done?authId=1` }, 401) : json([]);
+        return npm.challenges ? json({ authUrl: `https://${NPM_RP_ID}/auth/cli/1`, doneUrl: `${origin}/-/v1/done?authId=1` }, 401) : json([]);
       }
       if (pathname === "/-/package/@acme%2fsite/visibility") return json({ [PACKAGE]: "public" });
       return new Response("no", { status: 404 });
@@ -138,7 +138,8 @@ const listed = async (): Promise<unknown> => {
   const accounts: ReadonlyArray<unknown> = await t.query(makeFunctionReference<"query">("connection:forOrganization"), { organization: ORGANIZATION });
   return Option.getOrThrow(Arr.head(accounts));
 };
-const complete = (id: string, organization = ORGANIZATION, step = "passkey") => run("connection:completeSetupStep", { connection: id, organization, step });
+const complete = (id: string, organization = ORGANIZATION, step = "passkey") =>
+  withNpmSite(server.url.origin, () => run("connection:completeSetupStep", { connection: id, organization, step }));
 const readPackage = (id: string) => run("packages:get", { connection: id, caller: { holder: HOLDER, organization: ORGANIZATION }, id: PACKAGE });
 
 const INCOMPLETE = { _tag: "SetupIncomplete", missing: ["passkey"] };

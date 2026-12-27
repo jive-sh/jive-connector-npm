@@ -8,8 +8,8 @@ export {
   npmPasskeySetupOf,
   npmTfaSettingsUrl,
   type NpmPasskeySetup,
+  type NpmSecurityKeyChallenge,
   type NpmSecurityKeyResult,
-  type NpmSecurityKeySign,
   type NpmSecurityKeySigner,
 } from "../npmSecurityKey";
 export { NPM_AUDIENCE, PIPELINE_WORKFLOW_FILE } from "../oidc";

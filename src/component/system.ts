@@ -3,6 +3,7 @@ import { npmRegistryUrl } from "./npm/registryUrl";
 import { endWebSession, pollWebApproval, webApprovalOf } from "./npm/webLogin";
 import { Array as Arr, Data, Effect, Option, Record, pipe } from "effect";
 import {
+  organizationPasskeyStep,
   signInExpired,
   type ConnectorSystem,
   type SetupStep,
@@ -14,7 +15,7 @@ import {
 import type { packageRegistry } from "jive-resource-provider-package-registry";
 import { npmBlob, parseNpmBlob } from "../blob";
 import { npmIdentity } from "../identity";
-import { NPM_RP_ID, npmPasskeySetupInstructions, npmTfaSettingsUrl } from "../npmSecurityKey";
+import { NPM_RP_ID, npmPasskeySetupInstructions, npmTfaSettingsPathSegments } from "../npmSecurityKey";
 import { PIPELINE_WORKFLOW_FILE } from "../oidc";
 import { internal } from "./_generated/api";
 import { env } from "./_generated/server";
@@ -159,13 +160,13 @@ const provePasskey = ({ ctx, token, connection, organization, account }: Paramet
   });
 
 /** The person adds the organization's passkey as a security key of the npm account, on npm's own two-factor page. */
-const passkeyStep: SetupStep<NpmToken> = {
-  _tag: "OrganizationPasskey",
+const passkeyStep: SetupStep<NpmToken> = organizationPasskeyStep({
   step: PASSKEY_STEP,
   rpId: NPM_RP_ID,
-  guide: ({ organization, account }) => ({ instructions: npmPasskeySetupInstructions(organization), maybeUrl: npmTfaSettingsUrl(account.name) }),
+  instructions: ({ organization }) => npmPasskeySetupInstructions(organization),
+  pagePathSegmentsOf: ({ account }) => npmTfaSettingsPathSegments(account.name),
   prove: (input) => onNpm(provePasskey(input)),
-};
+});
 
 /**
  * Asks the installing deployment to sign npm's page with the organization's passkey, then reads the one-time result.
