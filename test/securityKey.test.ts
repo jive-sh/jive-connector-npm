@@ -227,7 +227,7 @@ test("submitOrgPasskey signs through buildOrganizationPasskeyAssertion, enforces
         expect(forms).toHaveLength(1);
 
         // Submitting npm's form proves nothing yet: npm's result endpoint does.
-        expect(await t.run(({ db }) => db.query("passkeyReferences").collect())).toEqual([]);
+        expect(await t.run(({ db }) => db.query("passkeyReferences").withIndex("by_creation_time").take(256))).toEqual([]);
 
         // Credential ID handling: noted passkey reference is used when none is passed, and explicit input takes precedence.
         await t.mutation(makeFunctionReference<"mutation">("passkeyReference:note"), { organization: "org-1", passkeyId: "noted-cred" });

@@ -181,7 +181,7 @@ test("the first release has its own approval and publishes the placeholder befor
           db
             .query("grants")
             .withIndex("by_connection_and_holder", (q) => q.eq("connection", connection).eq("holder", "repository:20"))
-            .collect(),
+            .take(256),
         ),
       ).toMatchObject([{ instance: "*" }, { instance: "wildcard" }]);
       const begun = await startWaiting({ ...identity, targets: pair });
@@ -227,7 +227,7 @@ test("the first release has its own approval and publishes the placeholder befor
       elapsed += 6_000;
       expect(await poll(existingRequest)).toMatchObject({ status: "refused", reason: expect.stringContaining("already exists") });
       expect(writes).toEqual(["first", "second", "placeholder", bootstrap.packageName]);
-      expect(await t.run(({ db }) => db.query("trustRequests").collect())).toEqual([]);
+      expect(await t.run(({ db }) => db.query("trustRequests").withIndex("by_creation_time").take(256))).toEqual([]);
     });
   } finally {
     await server.stop(true);

@@ -420,7 +420,7 @@ const issue = async (connection: string, repository: Repository, name: string, c
   });
 };
 
-const rows = () => t.run(async (ctx) => await ctx.db.query("packages").collect());
+const rows = () => t.run(async (ctx) => await ctx.db.query("packages").withIndex("by_creation_time").take(256));
 
 describe("packages.create", () => {
   test.each([
@@ -444,7 +444,7 @@ describe("packages.create", () => {
     }
     expect(npm.requests).toEqual([]);
     expect(await rows()).toEqual([]);
-    expect(await t.run(async (ctx) => await ctx.db.query("provisioningClaims").collect())).toEqual([]);
+    expect(await t.run(async (ctx) => await ctx.db.query("provisioningClaims").withIndex("by_creation_time").take(256))).toEqual([]);
   });
 
   test("still enforces the publish grant and pinned immutableId grant checks before npm is asked", async () => {
@@ -575,7 +575,9 @@ describe("provisioning", () => {
     expect(await provision({ connection: id, repository: SITE, name: "@acme/site" })).toMatchObject({ status: "inProgress", retryAfterSeconds: 10 });
     expect(npm.requests).toEqual([]);
     expect(await rows()).toEqual([]);
-    expect(await t.run(async (ctx) => await ctx.db.query("provisioningClaims").collect())).toMatchObject([{ holder: "other-job" }]);
+    expect(await t.run(async (ctx) => await ctx.db.query("provisioningClaims").withIndex("by_creation_time").take(256))).toMatchObject([
+      { holder: "other-job" },
+    ]);
   });
 
   test("creates the package, registers the publisher and binds the package to its repository", async () => {
@@ -776,7 +778,7 @@ describe("a package bound to one repository", () => {
         for (const claim of await ctx.db
           .query("provisioningClaims")
           .withIndex("by_package_name", (q) => q.eq("packageName", name))
-          .collect())
+          .take(256))
           await ctx.db.patch(claim._id, { expiresAt: 0 });
       });
     };
@@ -824,7 +826,7 @@ describe("packages.remove", () => {
 
   const remove = (repository: Repository) => run("packages:remove", { connection: id, caller: callerOf(repository), id: "@acme/site" });
   const unpublished = () => Option.exists(packageNamed("@acme/site"), ({ maybeUnpublishedAt }) => Option.isSome(maybeUnpublishedAt));
-  const claims = () => t.run(async (ctx) => await ctx.db.query("provisioningClaims").collect());
+  const claims = () => t.run(async (ctx) => await ctx.db.query("provisioningClaims").withIndex("by_creation_time").take(256));
   const READ = "GET /@acme%2fsite?write=true";
   const DELETE = `DELETE /@acme%2fsite/-rev/${REVISION}`;
 
@@ -866,7 +868,7 @@ describe("packages.remove", () => {
     // As npm's CLI retries: both requests carry the one-time result, and no request before the approval did.
     expect(npm.oneTimePasswords).toEqual([`${READ} ${ONE_TIME_RESULT}`, `${DELETE} ${ONE_TIME_RESULT}`]);
     expect(unpublished()).toBe(true);
-    expect(await t.run(async (ctx) => await ctx.db.query("passkeyApprovals").collect())).toEqual([]);
+    expect(await t.run(async (ctx) => await ctx.db.query("passkeyApprovals").withIndex("by_creation_time").take(256))).toEqual([]);
   });
 
   test.each([
@@ -1061,7 +1063,9 @@ describe("the connection", () => {
 
   test("stores the token sealed", async () => {
     await connect();
-    expect(JSON.stringify(await t.run(async (ctx) => await ctx.db.query("connections").collect()))).not.toContain(ORGANIZATION_TOKEN);
+    expect(JSON.stringify(await t.run(async (ctx) => await ctx.db.query("connections").withIndex("by_creation_time").take(256)))).not.toContain(
+      ORGANIZATION_TOKEN,
+    );
   });
 
   test("ends a token Jive made for it", async () => {
@@ -1100,7 +1104,7 @@ describe("resource types", () => {
     const started = Schema.decodeUnknownSync(Schema.Struct({ requestId: Schema.String }))(answer);
     // npm's login asks to be polled no sooner than every five seconds: the test moves that moment to now.
     await t.run(async (ctx) => {
-      for (const { _id, state } of await ctx.db.query("deviceSignIns").collect()) {
+      for (const { _id, state } of await ctx.db.query("deviceSignIns").withIndex("by_creation_time").take(256)) {
         if (state.status === "waiting") await ctx.db.patch(_id, { state: { ...state, pollAt: 0 } });
       }
     });
@@ -1387,7 +1391,7 @@ describe("packages.setup", () => {
     ).toEqual({ status: "refused", reason: "@acme/site is provisioned for another code repository" });
     expect(npm.requests).toEqual([]);
     expect(await rows()).toEqual([]);
-    expect(await t.run(async (ctx) => await ctx.db.query("packageReservations").collect())).toMatchObject([
+    expect(await t.run(async (ctx) => await ctx.db.query("packageReservations").withIndex("by_creation_time").take(256))).toMatchObject([
       { packageName: "@acme/site", codeRepositoryId: NUMERIC_SITE.id },
     ]);
   });

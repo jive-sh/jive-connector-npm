@@ -66,7 +66,7 @@ const grantsOf = (ctx: QueryCtx, connection: Id<"connections">, holder: string) 
   ctx.db
     .query("grants")
     .withIndex("by_connection_and_holder", (q) => q.eq("connection", connection).eq("holder", holder))
-    .collect();
+    .take(512);
 
 async function exactTargets(ctx: QueryCtx, args: { organization: string; connection: string; targets: TrustTarget[] }) {
   const maybeConnection = await trustedConnection(ctx, args);
@@ -148,9 +148,9 @@ const isFirstRelease = (request: Pick<Doc<"trustRequests">, "firstRelease">): bo
 async function activeRequest(ctx: QueryCtx, asked: Pick<Doc<"trustRequests">, "organization" | "firstRelease">) {
   const rows = await ctx.db
     .query("trustRequests")
-    .withIndex("by_organization", (q) => q.eq("organization", asked.organization))
-    .collect();
-  return Arr.findFirst(rows, (row) => isFirstRelease(row) === isFirstRelease(asked) && row.expiresAt > Date.now());
+    .withIndex("by_organization_and_expires_at", (q) => q.eq("organization", asked.organization).gt("expiresAt", Date.now()))
+    .take(64);
+  return Arr.findFirst(rows, (row) => isFirstRelease(row) === isFirstRelease(asked));
 }
 
 /** Whether `leaseId` is the lease that stands on the request. */

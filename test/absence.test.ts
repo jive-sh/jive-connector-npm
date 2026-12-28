@@ -361,7 +361,7 @@ describe("what the component keeps", () => {
     expect(await write("trustData:lock", { ...identity, requestId, leaseId: "b" })).toEqual({ locked: false, account: "acme-bot", count: 1 });
     expect(await write("trustData:save", { requestId, leaseId: "b", secret })).toBe(false);
     expect(await write("trustData:save", { requestId, leaseId: "a", secret: { keyVersion: 1, sealed: "t" } })).toBe(true);
-    const rows = await t.run(async ({ db }) => db.query("trustRequests").collect());
+    const rows = await t.run(async ({ db }) => db.query("trustRequests").withIndex("by_creation_time").take(256));
     // Saving ends the lease: its key is gone from the row.
     expect(rows.filter((row) => row._id === requestId).map((row) => Object.keys(row).sort())).toEqual([
       ["_creationTime", "_id", "account", "connection", "expiresAt", "organization", "owner", "secret", "targets"],

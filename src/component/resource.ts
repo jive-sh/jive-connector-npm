@@ -63,7 +63,7 @@ export const packagesOfCodeRepositories = query({
         ctx.db
           .query("packages")
           .withIndex("by_code_repository", (q) => q.eq("codeRepositoryId", id))
-          .collect(),
+          .take(256),
       ),
     );
     return packages.flat().map(({ packageName, codeRepositoryId, lastProvisionedAt }) => ({ packageName, codeRepositoryId, lastProvisionedAt }));

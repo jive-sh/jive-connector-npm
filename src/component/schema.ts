@@ -8,7 +8,7 @@ import { trustRequest, verifiedPublisher } from "./trustState";
 export default defineSchema({
   ...connectionTables,
   deviceSignIns: deviceSignInTable,
-  trustRequests: defineTable(trustRequest).index("by_organization", ["organization"]),
+  trustRequests: defineTable(trustRequest).index("by_organization", ["organization"]).index("by_organization_and_expires_at", ["organization", "expiresAt"]),
 
   /**
    * Each package `packages.setup` (or `trustSetup`) provisioned. It is bound to the code repository that first
