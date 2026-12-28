@@ -44,7 +44,12 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
       completeSetupStep: FunctionReference<
         "action",
         "internal",
-        { connection: string; organization: string; step: string },
+        {
+          connection: string;
+          organization: string;
+          sshPublicKey?: string;
+          step: string;
+        },
         | { status: "completed" }
         | { status: "missing" }
         | { reason: string; status: "refused" },
@@ -115,15 +120,26 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           connection: string;
           expiresAt: number | null;
           resources: Array<{ provider: string; resourceType: string }>;
-          setup: Array<{
-            _tag: "OrganizationPasskey";
-            completedAt?: number;
-            instructions: string;
-            rpId: string;
-            signerConfigured: boolean;
-            step: string;
-            url?: string;
-          }>;
+          setup: Array<
+            | {
+                _tag: "OrganizationPasskey";
+                completedAt?: number;
+                instructions: string;
+                rpId: string;
+                signerConfigured: boolean;
+                step: string;
+                url?: string;
+              }
+            | {
+                _tag: "OrganizationSshKey";
+                completedAt?: number;
+                instructions: string;
+                keyTitle: string;
+                sshPublicKey?: string;
+                step: string;
+                url?: string;
+              }
+          >;
           status:
             | { _tag: "Connected" }
             | { _tag: "SetupIncomplete"; missing: Array<string> }
@@ -183,19 +199,6 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
-      offers: FunctionReference<
-        "query",
-        "internal",
-        {},
-        Array<{
-          description: string;
-          label: string;
-          permissions: Array<string>;
-          provider: string;
-          resourceType: string;
-        }>,
-        Name
-      >;
       ofOrganization: FunctionReference<
         "query",
         "internal",
@@ -239,6 +242,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             operations: Array<{
               args: Record<string, { fieldType: any; optional: boolean }>;
               authorizeAt?: "createdIn";
+              execution?: "action" | "mutation" | "query";
               idArguments: Array<{
                 argument: string;
                 permission: string;
@@ -247,6 +251,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               name: string;
               requires: string;
               returns: any;
+              watchable?: boolean;
             }>;
             parent: any;
             permissions: Array<string>;

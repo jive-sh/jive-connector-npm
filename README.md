@@ -160,7 +160,7 @@ Before 0.2.0, `remove` deleted nothing. It answered `personNeeded` with the pack
 
 ## Moving from jive-connector-package-registry-npm
 
-This package was published as `jive-connector-package-registry-npm` up to 0.8.1. `jive-connector-npm` 0.1.0 is that component on `jive-abstract-connector` 0.10.0. A sign-in now names the resource types it enables, as described above. The connection functions `offers`, `request`, `exportSealed` and `importSealed` are new. The component is still named `packageRegistryNpm`. So a consumer that swaps the package keeps its `packages` and `provisioningClaims` tables, its sealed connections and grants, and every connection address of the form `packageRegistryNpm:<id>`. No data moves.
+This package was published as `jive-connector-package-registry-npm` up to 0.8.1. `jive-connector-npm` 0.1.0 is that component on `jive-abstract-connector` 0.10.0. A sign-in now names the resource types it enables, as described above. The connection functions `schema`, `request`, `exportSealed` and `importSealed` are new. The component is still named `packageRegistryNpm`. So a consumer that swaps the package keeps its `packages` and `provisioningClaims` tables, its sealed connections and grants, and every connection address of the form `packageRegistryNpm:<id>`. No data moves.
 
 An organization server built on `jive-abstract-organization`'s `installConnectors` changes four lines. Its sign-in sends the selected resource types only for a connector marked `requestedResources: true`:
 

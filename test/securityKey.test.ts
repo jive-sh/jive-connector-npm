@@ -283,6 +283,7 @@ test("submitOrgPasskey signs through buildOrganizationPasskeyAssertion, enforces
 test("derives and validates npm TFA setup deep links via passkeySiteUrl and organizationPasskeyStep", () => {
   const step = Option.getOrThrow(Arr.head(npmSystem.setupSteps));
   expect(step._tag).toBe("OrganizationPasskey");
+  if (step._tag !== "OrganizationPasskey") throw new Error("expected OrganizationPasskey setup step");
   expect(step.step).toBe("passkey");
   expect(step.rpId).toBe(NPM_RP_ID);
 

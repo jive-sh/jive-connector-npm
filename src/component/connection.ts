@@ -1,7 +1,6 @@
 import { connector } from "./connector";
 
 export const {
-  offers,
   status,
   forOrganization,
   types,
