@@ -37,11 +37,17 @@ test("declares npm's browser approval without credential inputs", () => {
   expect(npmIdentity).toEqual({
     system: "npm",
     name: "npm",
-    connectHosts: [],
+    connectHosts: ["app"],
     signIn: { _tag: "Offered", declaration: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] } },
     reach: "account",
     passkeySites: ["www.npmjs.com"],
   });
+});
+
+test("declares the app connect host to match its device-code sign-in", () => {
+  expect(npmIdentity.connectHosts).toContain("app");
+  expect(npmIdentity.signIn._tag).toBe("Offered");
+  expect(npmIdentity.signIn.declaration.steps[0].kind).toBe("device-code");
 });
 
 const ORGANIZATION_TOKEN = "organization-npm-token";

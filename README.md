@@ -11,7 +11,7 @@ It is a Convex component. It implements one provider kind, `package-registry` fr
 
 ## Install
 
-Import `npmIdentity` from the package root for the system, display name and sign-in. A person signs in with npm's browser login, which the app shows as a device sign-in. No browser extension takes part, so its connect host list is empty.
+Import `npmIdentity` from the package root for the system, display name, connect hosts and sign-in. A person signs in with npm's browser login, which the app shows as a device sign-in (`connectHosts: ["app"]`). No browser extension takes part.
 
 ```ts
 import { defineApp } from "convex/server";

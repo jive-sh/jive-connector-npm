@@ -8,7 +8,7 @@ import { NPM_RP_ID } from "./npmSecurityKey";
 export const npmIdentity = {
   system: "npm",
   name: "npm",
-  connectHosts: [],
+  connectHosts: ["app"],
   signIn: { _tag: "Offered", declaration: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] } },
   reach: "account",
   passkeySites: [NPM_RP_ID],
