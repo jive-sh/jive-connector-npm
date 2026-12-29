@@ -2,11 +2,11 @@
   "$schema": "./package.schema.json",
   "name": "jive-connector-npm",
   "description": "The npm connector: sealed accounts, granted package provisioning, trusted publishers and per-package OIDC publish tokens.",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "jive:cicd:get-config": "jive-connector cicd get-config",
+    "jive:cicd:build:plan": "jive-connector cicd build-plan",
     "jive:cicd:build": "jive-connector cicd build",
     "jive:cicd:audit": "jive-connector cicd audit",
     "jive:cicd:deploy:plan": "jive-connector cicd deploy-plan",
@@ -18,7 +18,7 @@
   "dependencies": {
     "effect": "^4.0.0",
     "fflate": "^0.8.3",
-    "jive-abstract-connector": "0.23.0",
+    "jive-abstract-connector": "0.25.0",
     "jive-resource-provider-package-registry": "0.3.0",
     "jose": "6.2.18",
     "validate-npm-package-name": "8.0.0"
@@ -33,23 +33,5 @@
     "convex-test": "0.0.75",
     "typescript": "^5.9.3"
   },
-  "jive": {
-    "cicd": {
-      "deploy": {
-        "verb": "Publish Tag",
-        "branches": {
-          "main": [
-            "latest"
-          ]
-        },
-        "previews": false,
-        "sequentially": true
-      },
-      "runsOnPullRequests": true,
-      "runsOn": "ubuntu-latest",
-      "requiredSecrets": [
-        "NPM_TOKEN"
-      ]
-    }
-  }
+  "jive": {}
 }
