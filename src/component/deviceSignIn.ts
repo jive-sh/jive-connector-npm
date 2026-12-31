@@ -20,7 +20,7 @@ const deviceSignIn = defineDeviceSignIn({
       onSome: (grant) => ({ status: "granted" as const, grant }),
     });
   },
-  approve: async (ctx, { organization, deviceCode, requested }): Promise<DeviceSignInAttempt> => {
+  approve: async (ctx, { organization, deviceCode, requested, method }): Promise<DeviceSignInAttempt> => {
     const maybeResult = await pollWebLogin(deviceCode, npmRegistryUrl()).then(
       (polled) => Option.some(polled),
       () => Option.none(),
@@ -30,7 +30,7 @@ const deviceSignIn = defineDeviceSignIn({
     if (result.status === "pending") return { status: "retry", extraMs: result.extraMs };
     if (result.status === "expired") return result;
     const blob = npmBlob({ token: result.token, endable: true, maybeSessionExpiresAt: Option.some(result.expiresAt), maybePasskeyId: Option.none() });
-    const maybeAnswer = await ctx.runAction(api.connection.connect, { organization, reach: ["*"], requested, blob }).then(
+    const maybeAnswer = await ctx.runAction(api.connection.connect, { organization, reach: ["*"], requested, blob, method }).then(
       (connected) => Option.some(connected),
       () => Option.none(),
     );

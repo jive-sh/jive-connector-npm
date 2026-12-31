@@ -9,7 +9,18 @@ export const npmIdentity = {
   system: "npm",
   name: "npm",
   connectHosts: ["app"],
-  signIn: { _tag: "Offered", declaration: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] } },
+  signIn: {
+    _tag: "Offered",
+    canonicalType: "account",
+    label: "Account (device sign-in)",
+    description: "Sign in with your npm account in the browser.",
+    declaration: {
+      signInHost: "npmjs.com",
+      deviceCodeHasUserCode: false,
+      inputs: [],
+      steps: [{ kind: "device-code" }, { kind: "done" }],
+    },
+  },
   reach: "account",
   passkeySites: [NPM_RP_ID],
 } as const satisfies ConnectorIdentity & { readonly connectHosts: ReadonlyArray<string> };

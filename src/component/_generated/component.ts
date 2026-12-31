@@ -67,6 +67,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           blob: string;
+          method?: string;
           organization: string;
           reach: Array<string>;
           requested: Array<{ provider: string; resourceType: string }>;
@@ -119,6 +120,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           account: { id: string; name: string };
           connection: string;
           expiresAt: number | null;
+          method?: string;
           resources: Array<{ provider: string; resourceType: string }>;
           setup: Array<
             | {
@@ -132,6 +134,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               }
             | {
                 _tag: "OrganizationSshKey";
+                canAutomate?: boolean;
                 completedAt?: number;
                 instructions: string;
                 keyTitle: string;
@@ -155,6 +158,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           expiresAt: number | null;
           fromSystem: string;
           keyVersion: number;
+          method?: string;
           organization: string;
           reach: Array<string>;
           refreshable: boolean;
@@ -208,10 +212,88 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { reason: string; status: "refused" },
         Name
       >;
+      options: FunctionReference<
+        "query",
+        "internal",
+        {},
+        Array<{
+          canonicalType?: string;
+          description: string;
+          deviceCodeHasUserCode?: boolean;
+          id: string;
+          inputs: Array<{
+            description?: string;
+            file?: boolean;
+            input:
+              | { _tag: "FreeText" }
+              | { _tag: "Choice"; options: Array<string> };
+            label?: string;
+            multiline?: boolean;
+            name: string;
+            optional?: boolean;
+            secret?: boolean;
+          }>;
+          instructions?: string;
+          label: string;
+          setupSteps?: Array<
+            | {
+                _tag: "OrganizationPasskey";
+                methods?: Array<string>;
+                rpId: string;
+                step: string;
+              }
+            | {
+                _tag: "OrganizationSshKey";
+                canAutomate?: boolean;
+                host?: string;
+                methods?: Array<string>;
+                step: string;
+              }
+          >;
+          signInHost?: string;
+          steps: Array<{ kind: "device-code" | "oauth-pkce" | "done" }>;
+        }>,
+        Name
+      >;
+      pollSetupStep: FunctionReference<
+        "action",
+        "internal",
+        {
+          connection: string;
+          organization: string;
+          requestId: string;
+          sshPublicKey?: string;
+          step: string;
+        },
+        | {
+            requestId: string;
+            status: "waiting";
+            step:
+              | {
+                  expiresAt: number;
+                  kind: "device-code";
+                  pollAfterMs: number;
+                  userCode: string;
+                  verificationUrl: string;
+                  verificationUrlComplete?: string;
+                }
+              | {
+                  authorizationUrl: string;
+                  expiresAt: number;
+                  kind: "oauth-pkce";
+                  pollAfterMs: number;
+                };
+          }
+        | { status: "completed" }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
+        Name
+      >;
       request: FunctionReference<
         "query",
         "internal",
         {
+          method?: string;
           replacing?: { connection: string; organization: string };
           requested: Array<{ provider: string; resourceType: string }>;
         },
@@ -235,6 +317,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           resourceTypes: Array<{
             changes: any;
             description: string;
+            events?: Array<{ description: string; name: string; payload: any }>;
             idParts?: Array<string>;
             label: string;
             module: string;
@@ -254,6 +337,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
               watchable?: boolean;
             }>;
             parent: any;
+            permissionCapabilities?: Record<string, Array<string>>;
             permissions: Array<string>;
             requires: {
               create: string;
@@ -278,6 +362,60 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             spec: any;
           }>;
         }>,
+        Name
+      >;
+      setupSteps: FunctionReference<
+        "query",
+        "internal",
+        {},
+        Array<
+          | {
+              _tag: "OrganizationPasskey";
+              methods?: Array<string>;
+              rpId: string;
+              step: string;
+            }
+          | {
+              _tag: "OrganizationSshKey";
+              canAutomate?: boolean;
+              host?: string;
+              methods?: Array<string>;
+              step: string;
+            }
+        >,
+        Name
+      >;
+      startSetupStep: FunctionReference<
+        "action",
+        "internal",
+        {
+          connection: string;
+          organization: string;
+          sshPublicKey?: string;
+          step: string;
+        },
+        | {
+            requestId: string;
+            status: "waiting";
+            step:
+              | {
+                  expiresAt: number;
+                  kind: "device-code";
+                  pollAfterMs: number;
+                  userCode: string;
+                  verificationUrl: string;
+                  verificationUrlComplete?: string;
+                }
+              | {
+                  authorizationUrl: string;
+                  expiresAt: number;
+                  kind: "oauth-pkce";
+                  pollAfterMs: number;
+                };
+          }
+        | { status: "completed" }
+        | { status: "missing" }
+        | { reason: string; status: "refused" },
         Name
       >;
       status: FunctionReference<
@@ -342,6 +480,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "internal",
         {
           inputs?: Record<string, string>;
+          method?: string;
           organization: string;
           owner: string;
           requested: Array<{ provider: string; resourceType: string }>;

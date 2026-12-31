@@ -38,7 +38,18 @@ test("declares npm's browser approval without credential inputs", () => {
     system: "npm",
     name: "npm",
     connectHosts: ["app"],
-    signIn: { _tag: "Offered", declaration: { inputs: [], steps: [{ kind: "device-code" }, { kind: "done" }] } },
+    signIn: {
+      _tag: "Offered",
+      canonicalType: "account",
+      label: "Account (device sign-in)",
+      description: "Sign in with your npm account in the browser.",
+      declaration: {
+        signInHost: "npmjs.com",
+        deviceCodeHasUserCode: false,
+        inputs: [],
+        steps: [{ kind: "device-code" }, { kind: "done" }],
+      },
+    },
     reach: "account",
     passkeySites: ["www.npmjs.com"],
   });
@@ -1563,7 +1574,27 @@ describe("packages.setup", () => {
   });
 });
 
-test("connection.schema exposes the package-registry provider, organization and package resource types, and package.setup", async () => {
+test("connection.options exposes npm's single sign-in option with flat setup metadata and passkey step", async () => {
+  expect(await read("connection:options", {})).toEqual([
+    {
+      id: "default",
+      label: "Account (device sign-in)",
+      description: "Sign in with your npm account in the browser.",
+      canonicalType: "account",
+      signInHost: "npmjs.com",
+      deviceCodeHasUserCode: false,
+      inputs: [],
+      steps: [{ kind: "device-code" }, { kind: "done" }],
+      setupSteps: [{ _tag: "OrganizationPasskey", step: "passkey", rpId: NPM_RP_ID }],
+    },
+  ]);
+});
+
+test("connection.setupSteps exposes npm's organization passkey setup step descriptor", async () => {
+  expect(await read("connection:setupSteps", {})).toEqual([{ _tag: "OrganizationPasskey", step: "passkey", rpId: NPM_RP_ID }]);
+});
+
+test("connection.schema exposes package-registry resource types, permissionCapabilities, and package.setup", async () => {
   const Setup = Schema.Struct({
     requires: Schema.String,
     resourceArguments: Schema.Array(
@@ -1582,18 +1613,27 @@ test("connection.schema exposes the package-registry provider, organization and 
       Schema.Struct({
         name: Schema.String,
         module: Schema.String,
+        permissions: Schema.Array(Schema.String),
+        permissionCapabilities: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.Array(Schema.String))),
         setup: Schema.OptionFromOptionalKey(Setup),
       }),
     ),
   });
-  expect(Schema.decodeUnknownSync(Schema.Array(Provider))(await read("connection:schema", {}))).toEqual([
+  const decoded = Schema.decodeUnknownSync(Schema.Array(Provider))(await read("connection:schema", {}));
+  expect(
+    decoded.map(({ provider, resourceTypes }) => ({
+      provider,
+      resourceTypes: resourceTypes.map(({ name, module, permissions, setup }) => ({ name, module, permissions, setup })),
+    })),
+  ).toEqual([
     {
       provider: "package-registry",
       resourceTypes: [
-        { name: "organization", module: "organizations", setup: Option.none() },
+        { name: "organization", module: "organizations", permissions: ["read"], setup: Option.none() },
         {
           name: "package",
           module: "packages",
+          permissions: ["publish", "administer"],
           setup: Option.some({
             requires: "administer",
             resourceArguments: [{ argument: "repository", provider: "git-host", resourceType: "repository", optional: false }],
@@ -1607,4 +1647,16 @@ test("connection.schema exposes the package-registry provider, organization and 
       ],
     },
   ]);
+  const resourceTypes = decoded.flatMap((provider) => provider.resourceTypes);
+  for (const resourceType of resourceTypes) {
+    expect(Option.isSome(resourceType.permissionCapabilities)).toBe(true);
+    if (Option.isSome(resourceType.permissionCapabilities)) {
+      const capabilities = resourceType.permissionCapabilities.value;
+      expect(Object.keys(capabilities).sort()).toEqual([...resourceType.permissions].sort());
+      for (const entries of Object.values(capabilities)) {
+        expect(entries.length).toBeGreaterThan(0);
+        expect(entries.every((entry) => entry.trim().length > 0)).toBe(true);
+      }
+    }
+  }
 });
