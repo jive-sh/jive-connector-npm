@@ -225,8 +225,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
             description?: string;
             file?: boolean;
             input:
-              | { _tag: "FreeText" }
-              | { _tag: "Choice"; options: Array<string> };
+              { _tag: "FreeText" } | { _tag: "Choice"; options: Array<string> };
             label?: string;
             multiline?: boolean;
             name: string;
