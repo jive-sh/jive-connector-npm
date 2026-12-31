@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Option } from "effect";
-import { beginWebLogin, endWebSession, pollWebLogin, webApprovalOf } from "../src/component/npm/webLogin";
+import { beginWebLogin, endWebSession, pollWebApproval, pollWebLogin, webApprovalOf } from "../src/component/npm/webLogin";
 import { empty, headerOf } from "./json";
 
 test("npm's browser login keeps polling information away from the approval link and never follows a redirect", async () => {
@@ -117,4 +117,43 @@ test("a registry outage or rate limit while npm's sign-in is open keeps the logi
   }
   // Unreachable: the server is gone.
   expect(await pollWebLogin(deviceCode, server.url.origin)).toEqual({ status: "pending", extraMs: 0 });
+});
+
+test("a cross-IP 403 forbidden while npm's sign-in is open keeps the login waiting until 200, while 404, 410, and expiry still end it", async () => {
+  const token = "npm_fixture_ephemeral_session";
+  const answers = [Response.json({ message: "forbidden" }, { status: 403 }), Response.json({ token }), empty(404), empty(410)];
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Option.getOrElse(Option.fromUndefinedOr(answers.shift()), () => empty(404)) });
+  const deviceCode = JSON.stringify({ poll: `${server.url.origin}/-/v1/done?sessionId=fixture`, startedAt: Date.now() });
+  const expiredCode = JSON.stringify({ poll: `${server.url.origin}/-/v1/done?sessionId=fixture`, startedAt: Date.now() - 11 * 60_000 });
+  try {
+    expect(await pollWebLogin(deviceCode, server.url.origin)).toEqual({ status: "pending", extraMs: 0 });
+    expect(await pollWebLogin(deviceCode, server.url.origin)).toMatchObject({ status: "connected", token });
+    expect(await pollWebLogin(deviceCode, server.url.origin)).toEqual({ status: "expired" });
+    expect(await pollWebLogin(deviceCode, server.url.origin)).toEqual({ status: "expired" });
+    expect(await pollWebLogin(expiredCode, server.url.origin)).toEqual({ status: "expired" });
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("pollWebApproval treats 403, 429, and 5xx as pending, returns the OTP on 200, and expires on 404", async () => {
+  const otp = "npm-one-time-result-403";
+  const answers = [
+    Response.json({ message: "forbidden" }, { status: 403 }),
+    empty(429),
+    new Response("error", { status: 500 }),
+    Response.json({ token: otp }),
+    empty(404),
+  ];
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Option.getOrElse(Option.fromUndefinedOr(answers.shift()), () => empty(404)) });
+  const pollUrl = `${server.url.origin}/-/v1/done?authId=fixture`;
+  try {
+    expect(await pollWebApproval(pollUrl, server.url.origin)).toEqual({ status: "pending" });
+    expect(await pollWebApproval(pollUrl, server.url.origin)).toEqual({ status: "pending" });
+    expect(await pollWebApproval(pollUrl, server.url.origin)).toEqual({ status: "pending" });
+    expect(await pollWebApproval(pollUrl, server.url.origin)).toEqual({ status: "approved", otp });
+    expect(await pollWebApproval(pollUrl, server.url.origin)).toEqual({ status: "expired" });
+  } finally {
+    await server.stop(true);
+  }
 });

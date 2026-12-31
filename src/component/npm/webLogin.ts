@@ -7,6 +7,14 @@ const LOGIN_WINDOW_MS = 10 * 60 * 1000;
 const SESSION_MS = NPM_SESSION_MINUTES * 60 * 1000;
 const POLL_MS = 5000;
 export type WebLoginAnswer = { status: "pending"; extraMs: number } | { status: "expired" } | { status: "connected"; token: string; expiresAt: number };
+export type WebApprovalAnswer = { status: "pending" } | { status: "expired" } | { status: "approved"; otp: string };
+
+/**
+ * Whether npm's done endpoint hasn't settled yet. npm binds each login/approval done URL to the originating egress IP
+ * and answers 403 `{"message":"forbidden"}` from any other IP; Convex actions egress from multiple IPs, so 403 is
+ * treated as pending alongside 202, 429, and 5xx until a poll lands on the originating IP or the window expires.
+ */
+const saysNothingYet = ({ status }: Response): boolean => status === 202 || status === 403 || status === 429 || status >= 500;
 
 const registry = (registryUrl: string) => {
   const url = new URL(registryUrl);
@@ -77,7 +85,7 @@ export async function pollWebLogin(deviceCode: string, registryUrl: string): Pro
   );
   if (Option.isNone(maybeResponse)) return { status: "pending", extraMs: 0 };
   const response = maybeResponse.value;
-  if (response.status === 202 || response.status === 429 || response.status >= 500) {
+  if (saysNothingYet(response)) {
     const maybeSeconds = Option.filter(Option.map(Option.fromNullOr(response.headers.get("retry-after")), Number), Number.isSafeInteger);
     return {
       status: "pending",
@@ -121,14 +129,11 @@ export function webApprovalOf(pageUrl: string, resultUrl: string, registryUrl: s
   }));
 }
 
-export async function pollWebApproval(
-  poll: string,
-  registryUrl: string,
-): Promise<{ status: "pending" } | { status: "expired" } | { status: "approved"; otp: string }> {
+export async function pollWebApproval(poll: string, registryUrl: string): Promise<WebApprovalAnswer> {
   const maybeUrl = addressOn(poll, registry(registryUrl).origin, "/-/");
   if (Option.isNone(maybeUrl)) return { status: "expired" };
   const response = await fetch(maybeUrl.value, { redirect: "manual", signal: AbortSignal.timeout(20_000), headers: { accept: "application/json" } });
-  if (response.status === 202) return { status: "pending" };
+  if (saysNothingYet(response)) return { status: "pending" };
   if (response.status !== 200) return { status: "expired" };
   return Option.match(await tokenIn(response, (token) => /^[\x21-\x7e]{1,4096}$/.test(token)), {
     onNone: () => ({ status: "expired" }),

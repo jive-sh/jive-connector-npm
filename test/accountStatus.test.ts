@@ -41,6 +41,7 @@ interface Npm {
   readonly challenges: boolean;
   readonly page: Answer;
   readonly approves: boolean;
+  readonly maybeDone: Option.Option<Answer>;
 }
 /** How npm answers, as each test starts from it. */
 const USUAL: Npm = {
@@ -49,6 +50,7 @@ const USUAL: Npm = {
   challenges: true,
   page: securityKeyPage([CREDENTIAL]),
   approves: true,
+  maybeDone: Option.none(),
 };
 let npm = USUAL;
 let submitted = 0;
@@ -66,7 +68,10 @@ const serve = () =>
         submitted += 1;
         return json({ ok: true });
       }
-      if (pathname === "/-/v1/done") return npm.approves && submitted > 0 ? json({ token: "one-time-result" }) : empty(202);
+      if (pathname === "/-/v1/done") {
+        if (Option.isSome(npm.maybeDone)) return npm.maybeDone.value();
+        return npm.approves && submitted > 0 ? json({ token: "one-time-result" }) : empty(202);
+      }
       // Anyone may read a package's document, so this one read carries no token.
       if (pathname === "/@acme%2fsite") return json({ name: PACKAGE, maintainers: [{ name: "acme-bot" }], versions: {} });
       if (Option.isSome(npm.maybeEveryCall)) return npm.maybeEveryCall.value();
@@ -190,6 +195,16 @@ describe("the organization's passkey as the account's security key", () => {
     expect(passkey.asked).toEqual([{ key: "npm-connector-key", rpId: NPM_RP_ID, maybeCredentialId: Option.none(), byteLength: 69 }]);
     // The only request that isn't a read is npm's own form.
     expect(requests.filter((request) => !request.startsWith("GET"))).toEqual(["POST /login/security-key/1"]);
+  });
+
+  test("retries past cross-IP 403 and 202 pending approval polls and completes setup once npm confirms", async () => {
+    const id = await connect();
+    await giveSigner();
+    const answers = [json({ message: "forbidden" }, 403), empty(202), json({ token: "one-time-result" })];
+    npm = { ...USUAL, maybeDone: Option.some(() => Option.getOrElse(Option.fromUndefinedOr(answers.shift()), () => empty(404))) };
+    expect(await complete(id)).toMatchObject({ status: "completed" });
+    expect(await listed()).toMatchObject({ status: { _tag: "Connected" }, setup: [{ completedAt: expect.any(Number) }] });
+    expect(requests.filter((request) => request === "GET /-/v1/done")).toHaveLength(3);
   });
 
   test.each<{ readonly name: string; readonly answers: Npm; readonly signatures: number }>([

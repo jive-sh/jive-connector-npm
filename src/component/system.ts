@@ -1,7 +1,7 @@
 import { PASSKEY_STEP, passkeyAccepted, submitOrgPasskey, type SubmitOrgPasskeyResult } from "./npm/orgPasskey";
 import { npmRegistryUrl } from "./npm/registryUrl";
-import { endWebSession, pollWebApproval, webApprovalOf } from "./npm/webLogin";
-import { Array as Arr, Data, Effect, Option, Record, pipe } from "effect";
+import { endWebSession, pollWebApproval, webApprovalOf, type WebApprovalAnswer } from "./npm/webLogin";
+import { Array as Arr, Data, Effect, Option, Record, Schedule, pipe } from "effect";
 import {
   organizationPasskeyStep,
   signInExpired,
@@ -131,6 +131,31 @@ const answerPage = (
     () => ({ submitted: false, reason: "the organization's passkey could not answer npm" }),
   );
 
+/** How many additional polls after submitting npm's security-key page while npm still answers pending (202/403/429/5xx). */
+const APPROVAL_POLL_RETRIES = 7;
+/** Delay between approval polls while waiting for npm (or a poll from the originating Convex egress IP) to confirm. */
+const APPROVAL_POLL_SPACE = "250 millis";
+
+/**
+ * Polls npm's approval result endpoint, retrying briefly while npm answers `pending` (brief propagation delay or a
+ * cross-IP 403 from Convex egress rotation) before settling on `approved`, `expired`, or `pending`.
+ */
+const pollApprovalUntilSettled = (pollUrl: string): Effect.Effect<WebApprovalAnswer, SystemFailure> =>
+  Effect.gen(function* () {
+    const settled = yield* pipe(
+      Effect.gen(function* () {
+        const answer = yield* run(() => pollWebApproval(pollUrl, npmRegistryUrl()));
+        if (answer.status === "pending") return yield* Effect.fail("pending" as const);
+        return answer;
+      }),
+      Effect.retry({ schedule: Schedule.spaced(APPROVAL_POLL_SPACE), times: APPROVAL_POLL_RETRIES, while: (error) => error === "pending" }),
+      Effect.result,
+    );
+    if (settled._tag === "Success") return settled.success;
+    if (settled.failure === "pending") return { status: "pending" as const };
+    return yield* Effect.fail(settled.failure);
+  });
+
 /**
  * npm's own proof that the organization's passkey is a security key of the account. npm puts its security-key page in
  * front of a package's trusted publishers (https://github.com/npm/cli/blob/latest/lib/commands/trust/list.js reads them
@@ -154,7 +179,7 @@ const provePasskey = ({ ctx, token, connection, organization, account }: Paramet
     const accepted = maybeApproval.value;
     const signed = yield* answerPage(ctx, { organization, pageUrl: accepted.page, token });
     if (!signed.submitted) return yield* Effect.fail(failure(`npm didn't accept the key: ${signed.reason}`));
-    const polled = yield* run(() => pollWebApproval(accepted.poll, npmRegistryUrl()));
+    const polled = yield* pollApprovalUntilSettled(accepted.poll);
     if (polled.status !== "approved") return yield* Effect.fail(failure("npm hasn't confirmed the key"));
     yield* run(() => passkeyAccepted(ctx, { organization, connection, credentialId: signed.credentialId }));
   });
@@ -192,7 +217,7 @@ const withSecurityKey = <A>(
     const { organization } = call.caller;
     const signed = yield* answerPage(call.ctx, { organization, pageUrl: accepted.page, token: call.token });
     if (!signed.submitted) return approval;
-    const polled = yield* run(() => pollWebApproval(accepted.poll, npmRegistryUrl()));
+    const polled = yield* pollApprovalUntilSettled(accepted.poll);
     if (polled.status !== "approved") return approval;
     yield* run(() => passkeyAccepted(call.ctx, { organization, connection: call.connection, credentialId: signed.credentialId }));
     yield* run(() => call.ctx.runMutation(internal.resource.forgetPasskeyApproval, { packageName }));

@@ -705,6 +705,65 @@ describe("provisioning", () => {
     }
   });
 
+  test("retries past cross-IP 403 and 202 pending approval polls during guarded writes and succeeds once npm confirms", async () => {
+    const passkey = await makePasskey("org-passkey-auto-retry");
+    const approvals = new Approvals(passkey);
+    let maybePackage = Option.none<FakePackage>();
+    const pendingByAuth = new Map<string, Array<Response>>();
+    let donePolls = 0;
+    const autoServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const url = new URL(request.url);
+        const body = await request.text();
+        const maybeOtp = headerOf(request, "npm-otp");
+        if (url.pathname === "/-/whoami") return json({ username: "acme-bot" });
+        if (url.pathname === "/-/v1/done") {
+          donePolls += 1;
+          const authId = Option.getOrElse(Option.fromNullOr(url.searchParams.get("authId")), () => "");
+          const queue = Option.getOrElse(Option.fromUndefinedOr(pendingByAuth.get(authId)), () => {
+            const created = [json({ message: "forbidden" }, 403), empty(202)];
+            pendingByAuth.set(authId, created);
+            return created;
+          });
+          const maybePending = Option.fromUndefinedOr(queue.shift());
+          if (Option.isSome(maybePending)) return maybePending.value;
+        }
+        const maybeApproval = await approvals.answer(request.method, url, body);
+        if (Option.isSome(maybeApproval)) return maybeApproval.value;
+        const isTrust = url.pathname === "/-/package/@acme%2fretry/trust";
+        if (!isTrust && url.pathname !== "/@acme%2fretry") return no(404);
+        if (request.method === "GET") {
+          return Option.match(maybePackage, { onNone: () => no(404), onSome: (found) => (isTrust ? json(found.trust) : documentOf("@acme/retry", found)) });
+        }
+        if (!approvals.admits(maybeOtp)) return approvals.challenge(url.origin);
+        if (isTrust) return Option.match(maybePackage, { onNone: () => no(404), onSome: (found) => addPublishers(found, body) });
+        maybePackage = Option.some({ ...maintainedBy("acme-bot"), versions: ["0.0.0"] });
+        return json({ ok: true });
+      },
+    });
+    try {
+      await withNpmSite(autoServer.url.origin, () =>
+        withEnvironment({ NPM_REGISTRY_URL: autoServer.url.origin }, async () => {
+          t = convexTest(schema, { ...modules, "/convex/keys.ts": async () => passkey.functions });
+          const id = await connect();
+          await allow(id, DEPLOY_SETUP_HOLDER, [everyPackage("administer")]);
+          await write("connection:configurePasskeySigner", { organization: ORGANIZATION, signer: await run("keys:handle", {}), key: "npm-connector-key" });
+          expect(await provision({ connection: id, repository: SITE, name: "@acme/retry" })).toMatchObject({
+            status: "ready",
+            resource: { id: "@acme/retry", publishers: [{ status: "unvalidated" }] },
+          });
+          // Two guarded writes (placeholder publish + trusted publisher), each seeing 403, 202, then 200.
+          expect(donePolls).toBe(6);
+          expect((await accounts()).map(({ status }) => status)).toEqual([{ _tag: "Connected" }]);
+        }),
+      );
+    } finally {
+      await autoServer.stop(true);
+    }
+  });
+
   test("refuses a package the account doesn't maintain", async () => {
     const id = await connectForBoth();
     npm.packages.set("@acme/site", maintainedBy("someone-else"));
