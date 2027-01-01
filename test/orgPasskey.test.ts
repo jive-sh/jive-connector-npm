@@ -104,7 +104,7 @@ describe("buildOrganizationPasskeyAssertionWithSigner", () => {
       { rpId: "www.npmjs.com", origin: "http://www.npmjs.com" },
       { rpId: "www.npmjs.com", origin: "https://evil.example" },
       { rpId: "www.npmjs.com", origin: "https://www.npmjs.com/path" },
-      { rpId: "www.npmjs.com", origin: "https://www.npmjs.com:8443" },
+      { rpId: "www.npmjs.com", origin: "https://notwww.npmjs.com" },
       { rpId: "www.npmjs.com", origin: "not-a-url" },
       { rpId: "evil.example", origin: "https://www.npmjs.com" },
       { rpId: "https://www.npmjs.com", origin: "https://www.npmjs.com" },
