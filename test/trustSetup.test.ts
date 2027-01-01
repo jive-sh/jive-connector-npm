@@ -30,7 +30,6 @@ const startWaiting = async (args: Args) => {
   return reply;
 };
 const targets = (args: Args) => t.query(makeFunctionReference<"query", Args, ReadonlyArray<unknown>>("trustData:targets"), args);
-const enroll = (args: Args) => t.mutation(makeFunctionReference<"mutation", Args, number>("trustData:ensureAuditedGrants"), args);
 
 /** This test's clock, moved on by hand: npm's pages are polled no sooner than every few seconds. */
 const now = Date.now;
@@ -60,10 +59,10 @@ const convexWith = (maybePasskey: Option.Option<Passkey>) =>
     "/convex/trustSetup.ts": async () => trustSetup,
     ...Option.match(maybePasskey, { onNone: () => ({}), onSome: ({ functions }) => ({ "/convex/keys.ts": async () => functions }) }),
   });
-/** The organization's npm account, on which each target's repository may publish its package. */
-const connectionFor = (granted: ReadonlyArray<TrustTarget>) =>
-  t.run(async ({ db }) => {
-    const id = await db.insert("connections", {
+/** The organization's npm account. */
+const connectionFor = () =>
+  t.run(({ db }) =>
+    db.insert("connections", {
       organization: ORGANIZATION,
       account: { id: ACCOUNT, name: ACCOUNT },
       system: "npm",
@@ -74,18 +73,8 @@ const connectionFor = (granted: ReadonlyArray<TrustTarget>) =>
       refreshable: false,
       refreshLockedUntil: 0,
       connectedAt: Date.now(),
-    });
-    for (const target of granted)
-      await db.insert("grants", {
-        connection: id,
-        holder: `repository:${target.repositoryId}`,
-        resourceType: "package",
-        permission: "publish",
-        instance: target.packageName,
-        names: "resource",
-      });
-    return id;
-  });
+    }),
+  );
 
 const Publisher = Schema.Struct({
   type: Schema.String,
@@ -106,10 +95,15 @@ test("the first release has its own approval and publishes the placeholder befor
   const pair = [first, second];
   const bootstrap = targetOf("first-release", "30");
   const existing = { ...bootstrap, packageName: "already-published", repositoryId: "31" };
-  const ungranted = { ...first, packageName: "wildcard", repositoryId: "20" };
-  const connection = await connectionFor([...pair, bootstrap, existing]);
+  const boundElsewhere = { ...first, packageName: "bound-elsewhere", repositoryId: "20" };
+  const connection = await connectionFor();
   await t.run(({ db }) =>
-    db.insert("grants", { connection, holder: "repository:20", resourceType: "package", permission: "publish", instance: "*", names: "every" }),
+    db.insert("packages", {
+      packageName: boundElsewhere.packageName,
+      codeRepositoryId: "99",
+      trustedPublishers: [],
+      lastProvisionedAt: Date.now(),
+    }),
   );
   const configured = new Map<string, unknown>();
   const writes: Array<string> = [];
@@ -170,20 +164,10 @@ test("the first release has its own approval and publishes the placeholder befor
   };
   try {
     await withEnvironment({ CONNECTION_KEY: connectionKey(1), NPM_REGISTRY_URL: server.url.origin }, async () => {
-      expect(await targets({ ...scope, targets: [...pair, ungranted] })).toMatchObject([
+      expect(await targets({ ...scope, targets: [...pair, boundElsewhere] })).toMatchObject([
         { packageName: "first", verified: false },
         { packageName: "second", verified: false },
       ]);
-      expect(await enroll({ ...scope, targets: [first, ungranted] })).toBe(1);
-      expect(await enroll({ ...scope, targets: [first, ungranted] })).toBe(0);
-      expect(
-        await t.run(({ db }) =>
-          db
-            .query("grants")
-            .withIndex("by_connection_and_holder", (q) => q.eq("connection", connection).eq("holder", "repository:20"))
-            .take(256),
-        ),
-      ).toMatchObject([{ instance: "*" }, { instance: "wildcard" }]);
       const begun = await startWaiting({ ...identity, targets: pair });
       expect(begun).toMatchObject({ status: "waiting", count: 2, account: ACCOUNT });
       expect(begun).not.toHaveProperty("token");
@@ -237,7 +221,7 @@ test("the first release has its own approval and publishes the placeholder befor
 test("setting up again while an earlier npm sign-in is still recorded gives a new link that survives its sign-in", async () => {
   t = convexWith(Option.none());
   const target = targetOf("fixture", "10");
-  const connection = await connectionFor([target]);
+  const connection = await connectionFor();
   // npm's browser login as registry.npmjs.org answers it: each login is a session; its done URL answers 202 with
   // retry-after until someone signs in, then 200 with the token once, then 404 (as for any unknown session). npm forgets
   // a login nobody signed in to after 5 minutes (measured 2026-12-22: 202 until 300 s, then 404).
@@ -305,7 +289,7 @@ test("setting up again while an earlier npm sign-in is still recorded gives a ne
   }
 });
 
-test("a connection whose sign-in checked only organizations can't start package trust or seed publish grants", async () => {
+test("a connection whose sign-in checked only organizations can't start package trust", async () => {
   t = convexWith(Option.none());
   const connection = await t.run(({ db }) =>
     db.insert("connections", {
@@ -326,7 +310,6 @@ test("a connection whose sign-in checked only organizations can't start package 
   const account: unknown = await t.query(makeFunctionReference<"query">("trustData:connectedAccount"), { organization: ORGANIZATION, connection });
   expect(account).toBeNull();
   expect(await targets(args)).toEqual([]);
-  await expect(enroll(args)).rejects.toThrow("The audited npm package grants are unavailable.");
 });
 
 test("trustSetup automatically approves npm 2FA via the internal org signer handle and records connection verification", async () => {
@@ -334,7 +317,7 @@ test("trustSetup automatically approves npm 2FA via the internal org signer hand
   const approvals = new Approvals(passkey);
   t = convexWith(Option.some(passkey));
   const target = targetOf("auto-trusted", "40");
-  const connection = await connectionFor([target]);
+  const connection = await connectionFor();
   const configured = new Map<string, unknown>();
   let published = false;
   const server = Bun.serve({

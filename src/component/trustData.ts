@@ -1,8 +1,8 @@
 import { v } from "convex/values";
 import { Array as Arr, Option, Struct } from "effect";
 import { packageRegistry } from "jive-resource-provider-package-registry";
-import type { Doc, Id } from "./_generated/dataModel";
-import { internalMutation, internalQuery, mutation, query, type QueryCtx } from "./_generated/server";
+import type { Doc } from "./_generated/dataModel";
+import { internalMutation, internalQuery, query, type QueryCtx } from "./_generated/server";
 import { trustRequest, trustSetupArgs, trustTarget, type TrustTarget } from "./trustState";
 import { EVERY_RESOURCE_TYPE } from "./npm/credential";
 import { isPackageName } from "./npm/names";
@@ -53,21 +53,6 @@ async function isBoundElsewhere(ctx: QueryCtx, target: TrustTarget) {
   return Option.exists(await packageRow(ctx, target.packageName), isElsewhere) || Option.exists(await reservationRow(ctx, target.packageName), isElsewhere);
 }
 
-/** Whether the grant lets its holder publish exactly this package. One limited to an organization or a lasting id is not such a grant. */
-const grantsPublishing = (grant: Doc<"grants">, packageName: string) =>
-  grant.resourceType === "package" &&
-  grant.permission === "publish" &&
-  grant.names === "resource" &&
-  grant.instance === packageName &&
-  Option.isNone(Option.fromUndefinedOr(grant.organization)) &&
-  Option.isNone(Option.fromUndefinedOr(grant.immutableId));
-
-const grantsOf = (ctx: QueryCtx, connection: Id<"connections">, holder: string) =>
-  ctx.db
-    .query("grants")
-    .withIndex("by_connection_and_holder", (q) => q.eq("connection", connection).eq("holder", holder))
-    .take(512);
-
 async function exactTargets(ctx: QueryCtx, args: { organization: string; connection: string; targets: TrustTarget[] }) {
   const maybeConnection = await trustedConnection(ctx, args);
   if (Option.isNone(maybeConnection)) return [];
@@ -83,8 +68,7 @@ async function exactTargets(ctx: QueryCtx, args: { organization: string; connect
         (!connection.reach.includes("*") && !connection.reach.includes(target.repository.owner.toLowerCase()))
       )
         return [];
-      const grants = await grantsOf(ctx, connection._id, `repository:${target.repositoryId}`);
-      if (!grants.some((grant) => grantsPublishing(grant, target.packageName)) || (await isBoundElsewhere(ctx, target))) return [];
+      if (await isBoundElsewhere(ctx, target)) return [];
       const maybePublishers = Option.flatMap(await packageRow(ctx, target.packageName), (row) => Option.fromUndefinedOr(row.verifiedPublishers));
       const verified = Option.exists(maybePublishers, (publishers) =>
         publishers.some(
@@ -104,42 +88,6 @@ async function exactTargets(ctx: QueryCtx, args: { organization: string; connect
 export const targets = query({
   args: { ...connectionArgs, targets: v.array(trustTarget) },
   handler: exactTargets,
-});
-
-/** The installing organization can seed its reviewed exact grants without replacing existing ones. */
-export const ensureAuditedGrants = mutation({
-  args: { ...connectionArgs, targets: v.array(trustTarget) },
-  returns: v.number(),
-  handler: async (ctx, args) => {
-    const maybeAccount = await trustedConnection(ctx, args);
-    if (Option.isNone(maybeAccount) || args.targets.length > 80 || new Set(args.targets.map(({ packageName }) => packageName)).size !== args.targets.length) {
-      throw new Error("The audited npm package grants are unavailable.");
-    }
-    const account = maybeAccount.value;
-    let count = 0;
-    for (const target of args.targets) {
-      if (
-        !isPackageName(target.packageName) ||
-        !/^\d{1,20}$/.test(target.repositoryId) ||
-        (!account.reach.includes("*") && !account.reach.includes(target.repository.owner.toLowerCase()))
-      ) {
-        throw new Error("The audited npm package is outside the connection's scope.");
-      }
-      if (await isBoundElsewhere(ctx, target)) throw new Error("An audited npm package is bound to a different repository.");
-      const holder = `repository:${target.repositoryId}`;
-      if ((await grantsOf(ctx, account._id, holder)).some((grant) => grantsPublishing(grant, target.packageName))) continue;
-      await ctx.db.insert("grants", {
-        connection: account._id,
-        holder,
-        resourceType: "package",
-        instance: target.packageName,
-        permission: "publish",
-        names: "resource",
-      });
-      count++;
-    }
-    return count;
-  },
 });
 
 /** Whether a request, or a call about one, is for a package's first release: the two kinds never share a request. */

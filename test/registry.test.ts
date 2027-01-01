@@ -142,22 +142,11 @@ afterAll(async () => {
 });
 
 describe("packages.setup, against a fake registry", () => {
-  const DEPLOY_SETUP_HOLDER = "organization:deploy-setup:550e8400-e29b-41d4-a716-446655440000";
-  let setupGranted = false;
   /** Asks for the package via deploy-time setup, with a publisher for jive-sh/example's pipeline.yml in `latest`. */
-  const ensure = async (packageName: string, codeRepositoryId: string) => {
-    if (!setupGranted) {
-      await run("connection:allow", {
-        organization: ORGANIZATION,
-        connection,
-        holder: DEPLOY_SETUP_HOLDER,
-        grants: [{ resourceType: "package", instance: "*", permission: "administer" }],
-      });
-      setupGranted = true;
-    }
-    return await run("packages:setup", {
+  const ensure = async (packageName: string, codeRepositoryId: string) =>
+    await run("packages:setup", {
       connection,
-      caller: { organization: ORGANIZATION, holder: DEPLOY_SETUP_HOLDER },
+      organization: ORGANIZATION,
       id: packageName,
       repository: {
         provider: "git-host",
@@ -168,7 +157,6 @@ describe("packages.setup, against a fake registry", () => {
         immutableId: codeRepositoryId,
       },
     });
-  };
   const ready = (name: string) => ({ status: "ready", resource: expect.objectContaining({ id: name, name }) });
   /** A package the account maintains, with that publisher already registered. */
   function maintainedWithPublisher(packageName: string, id: string) {
@@ -334,39 +322,17 @@ describe("packages.setup, against a fake registry", () => {
   );
 
   test(
-    "packages.setup refuses repository holders, and packages.create and publisher updates are refused in Convex's runtime",
+    "packages.create and publisher updates are refused, and resolve and non-publisher updates work in Convex's runtime",
     async () => {
       const packageName = "@jive-sh/setup-runtime";
-      const repoHolder = "repository:9001";
-      await run("connection:allow", {
-        organization: ORGANIZATION,
-        connection,
-        holder: repoHolder,
-        grants: [
-          { resourceType: "package", instance: packageName, permission: "publish" },
-          { resourceType: "package", instance: packageName, permission: "administer" },
-        ],
+      expect(await run("packages:resolve", { connection, organization: ORGANIZATION, name: packageName })).toEqual({
+        status: "resolved",
+        immutableId: packageName,
       });
-      const repository = {
-        provider: "git-host",
-        resourceType: "repository",
-        id: "jive-sh/example",
-        system: "github",
-        parts: { organization: "jive-sh", name: "example" },
-        immutableId: "9001",
-      };
-      expect(
-        await run("packages:setup", {
-          connection,
-          caller: { organization: ORGANIZATION, holder: repoHolder },
-          id: packageName,
-          repository,
-        }),
-      ).toEqual({ status: "refused", reason: "only the organization's deploy setup may set up a package" });
       expect(
         await run("packages:create", {
           connection,
-          caller: { organization: ORGANIZATION, holder: repoHolder },
+          organization: ORGANIZATION,
           spec: {
             name: packageName,
             access: "public",
@@ -381,7 +347,7 @@ describe("packages.setup, against a fake registry", () => {
         expect(
           await run("packages:update", {
             connection,
-            caller: { organization: ORGANIZATION, holder: repoHolder },
+            organization: ORGANIZATION,
             id: packageName,
             changes: { publishers: [{ repository: { owner: "jive-sh", name: "example" }, workflowFile: "pipeline.yml", environment: "latest" }] },
           }),
@@ -389,7 +355,7 @@ describe("packages.setup, against a fake registry", () => {
         expect(
           await run("packages:update", {
             connection,
-            caller: { organization: ORGANIZATION, holder: repoHolder },
+            organization: ORGANIZATION,
             id: packageName,
             changes: { access: "restricted" },
           }),
