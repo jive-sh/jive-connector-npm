@@ -20,8 +20,6 @@ interface Asked {
 }
 
 const ORGANIZATION = "acme-organization";
-const HOLDER = "repository:1";
-const DEPLOY_SETUP_HOLDER = "organization:deploy-setup:550e8400-e29b-41d4-a716-446655440000";
 const SESSION = '{"token":"npm-session-token-1","endable":false,"sessionExpiresAt":32503680000000}';
 const text = (body: string, status = 200) => new Response(body, { status });
 const NOT_FOUND = () => text('{"error":"Not found"}', 404);
@@ -48,7 +46,7 @@ const serve = () =>
 const call = async (name: string, args: Readonly<Record<string, unknown>>): Promise<unknown> => t.action(makeFunctionReference<"action">(name), args);
 const read = async (name: string, args: Readonly<Record<string, unknown>>): Promise<unknown> => t.query(makeFunctionReference<"query">(name), args);
 const write = async (name: string, args: Readonly<Record<string, unknown>>): Promise<unknown> => t.mutation(makeFunctionReference<"mutation">(name), args);
-const onPackage = (id: string) => ({ connection, caller: { organization: ORGANIZATION, holder: HOLDER }, id });
+const onPackage = (id: string) => ({ connection, organization: ORGANIZATION, id });
 const sent = (method: string): ReadonlyArray<string> => asked.filter((one) => one.method === method).map(({ body }) => body);
 
 beforeAll(() => {
@@ -77,18 +75,6 @@ beforeEach(async () => {
     blob: SESSION,
   });
   connection = connected.connection;
-  await write("connection:allow", {
-    organization: ORGANIZATION,
-    connection,
-    holder: HOLDER,
-    grants: ["publish", "administer"].map((permission) => ({ resourceType: "package", instance: "*", permission })),
-  });
-  await write("connection:allow", {
-    organization: ORGANIZATION,
-    connection,
-    holder: DEPLOY_SETUP_HOLDER,
-    grants: [{ resourceType: "package", instance: "*", permission: "administer" }],
-  });
   asked = [];
 });
 
@@ -125,7 +111,7 @@ describe("a placeholder", () => {
   const provision = (name: string, access: string) =>
     call("packages:setup", {
       connection,
-      caller: { organization: ORGANIZATION, holder: DEPLOY_SETUP_HOLDER },
+      organization: ORGANIZATION,
       id: name,
       repository: {
         provider: "git-host",
@@ -339,12 +325,6 @@ describe("what the component keeps", () => {
     const target = { packageName: "site", repositoryId: "1", repository: { owner: "acme", name: "site" }, environment: "latest" };
     const identity = { organization: ORGANIZATION, connection, owner: "o" };
     const secret = { keyVersion: 1, sealed: "s" };
-    await write("connection:allow", {
-      organization: ORGANIZATION,
-      connection,
-      holder: HOLDER,
-      grants: [{ resourceType: "package", instance: "site", permission: "publish" }],
-    });
     const install = (fields: Readonly<Record<string, unknown>>) =>
       write("trustData:install", { ...identity, targets: [target], account: "acme-bot", expiresAt: Date.now() + 60_000, secret, ...fields });
     expect(await install({ account: "someone" })).toBeNull();

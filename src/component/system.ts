@@ -30,11 +30,12 @@ import { planPublisher } from "./publisherPlan";
 import type { Account, PublisherAttempt, TrustedPublisher, TrustedPublisherClaims } from "./validators";
 
 /**
- * npm, as jive-abstract-connector's `defineConnector` runs it: each function gets the open credential after the grant
- * of its caller was checked, and answers with a resource. The credential is the account's npm token.
+ * npm, as jive-abstract-connector's `defineConnector` runs it: each function gets the open credential after
+ * organization ownership, reach and enabled resource types were checked, and answers with a resource. The credential
+ * is the account's npm token.
  *
- * A package is bound to the code repository that first provisioned it (`packages` table), whatever a grant says: a
- * repository with a grant on every package still can't touch another repository's.
+ * A package is bound to the code repository that first provisioned it (`packages` table): another repository cannot
+ * re-provision or issue a publish token for it.
  */
 
 /** The token the registry calls use. `endable`: Jive got it for this connection alone, so ending it breaks nothing else. */
@@ -68,12 +69,6 @@ const run = <A>(call: () => Promise<A>): Effect.Effect<A, SystemFailure> =>
 /** The same for a function that answers null when it has nothing. */
 const maybeFound = <A>(call: () => Promise<A>): Effect.Effect<Option.Option<NonNullable<A>>, SystemFailure> => Effect.map(run(call), Option.fromNullishOr);
 
-/** The code repository a holder is, or none: `repository:<codeRepositoryId>`. */
-const repositoryOf = (holder: string): Option.Option<string> =>
-  holder.startsWith("repository:") && holder.length > "repository:".length ? Option.some(holder.slice("repository:".length)) : Option.none();
-
-/** The installing organization's deploy-time setup caller (`organization:deploy-setup:<uuid>`). */
-const DEPLOY_SETUP_HOLDER = /^organization:deploy-setup:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** A GitHub repository's lasting numeric id. */
 const REPOSITORY_IMMUTABLE_ID = /^\d{1,20}$/;
 /** One segment of a GitHub repository's owner or name: ASCII identifier characters, never a path step. */
@@ -91,12 +86,8 @@ const partsMatchRepository = (parts: Readonly<Record<string, string>>, repositor
   Option.exists(Record.get(parts, "organization"), (organization) => organization.toLowerCase() === repository.owner.toLowerCase()) &&
   Option.exists(Record.get(parts, "name"), (name) => name.toLowerCase() === repository.name.toLowerCase());
 
-const isAllowedSetupHolder = (holder: string): boolean => DEPLOY_SETUP_HOLDER.test(holder);
-
 const refused = (reason: string) => ({ status: "refused" as const, reason });
 const inProgress = { status: "inProgress" as const, retryAfterSeconds: RETRY_AFTER_SECONDS };
-
-const pinnedName = () => refused("npm exposes no immutable resource id to compare with this grant");
 
 /** What the organization's keychain is asked to approve. The connector keeps the reference, not the key. */
 type PasskeyApproval = {
@@ -119,7 +110,7 @@ const passkeyApproval = (operation: string, pageUrl: string, maybePasskeyId: Opt
 const passkeyIdOf = (call: ResourceCall): Effect.Effect<Option.Option<string>, SystemFailure> =>
   Option.isSome(call.token.maybePasskeyId)
     ? Effect.succeed(call.token.maybePasskeyId)
-    : maybeFound(() => call.ctx.runQuery(internal.passkeyReference.forOrganization, { organization: call.caller.organization }));
+    : maybeFound(() => call.ctx.runQuery(internal.passkeyReference.forOrganization, { organization: call.organization }));
 
 /** Answers one of npm's security-key pages with the organization's passkey, or says why it couldn't. */
 const answerPage = (
@@ -214,7 +205,7 @@ const withSecurityKey = <A>(
     const maybeApproval = webApprovalOf(page.pageUrl, page.resultUrl, npmRegistryUrl());
     if (Option.isNone(maybeApproval)) return approval;
     const accepted = maybeApproval.value;
-    const { organization } = call.caller;
+    const { organization } = call;
     const signed = yield* answerPage(call.ctx, { organization, pageUrl: accepted.page, token: call.token });
     if (!signed.submitted) return approval;
     const polled = yield* pollApprovalUntilSettled(accepted.poll);
@@ -561,13 +552,6 @@ const provisionForRepository = (
     );
   });
 
-/** Whether the holder is a code repository and the package is bound to, or reserved for, another. An account's holder is no repository. */
-const isAnothers = (ctx: SystemCtx, holder: string, packageName: string): Effect.Effect<boolean, SystemFailure> =>
-  Effect.map(
-    maybeFound(() => ctx.runQuery(internal.resource.packageOwner, { packageName })),
-    (maybeOwner) => Option.exists(Option.all({ owner: maybeOwner, repository: repositoryOf(holder) }), ({ owner, repository }) => owner !== repository),
-  );
-
 /** npm, for `defineConnector`. */
 export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
   system: npmIdentity.system,
@@ -630,14 +614,12 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
   // npm issues nothing that can be renewed without a person, so no connection of npm says it is refreshable.
   refresh: () => Effect.fail({ ...failure("an npm connection can't be renewed; connect npm again"), maybeCode: Option.some("notRefreshable") }),
 
-  issue: ({ ctx, caller, grant, job, maybeImmutableIds }) =>
+  issue: ({ ctx, grant, job }) =>
     Effect.gen(function* () {
-      if (Option.isSome(maybeImmutableIds)) return pinnedName();
       if (grant.resourceType !== "package" || grant.permission !== "publish") return refused("npm issues a token for publishing a package, and nothing else");
       if (job.step !== "deploy") return refused("only a deploy job gets a token to publish with");
       const maybeEnvironment = Option.fromNullOr(job.environment);
       if (Option.isNone(maybeEnvironment)) return refused("the job names no GitHub Actions environment");
-      if (caller.holder !== `repository:${job.repository.id}`) return refused("the caller isn't the job's own code repository");
       const packageName = grant.instance;
       if (!isPackageName(packageName)) return notAName(packageName);
       const maybeRecord = yield* maybeFound(() => ctx.runQuery(internal.resource.packageRecord, { packageName }));
@@ -671,10 +653,9 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
     /** An npm organization. npm makes one only on its web pages, and has no API to list a person's. */
     organization: {
       create: () => Effect.succeed({ status: "personNeeded" as const, reason: "npm makes an organization only on its own page", url: CREATE_ORGANIZATION_URL }),
-      get: ({ id, token, maybeImmutableIds }) =>
+      get: ({ id, token }) =>
         onNpm(
           Effect.gen(function* () {
-            if (Option.isSome(maybeImmutableIds)) return { status: "missing" as const };
             const npm = yield* NpmRegistry;
             if (!isOrganizationName(id)) return { status: "missing" as const };
             return (yield* npm.organizationExists({ organization: id, account: token }))
@@ -683,30 +664,18 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
           }),
         ),
       list: () => Effect.fail(failure("npm has no way to list the organizations of an account")),
-      update: ({ id, maybeImmutableIds }) =>
-        Effect.succeed(Option.isSome(maybeImmutableIds) ? pinnedName() : { status: "ready" as const, resource: { id, name: id } }),
-      remove: ({ id, maybeImmutableIds }) =>
-        Effect.succeed(
-          Option.isSome(maybeImmutableIds)
-            ? pinnedName()
-            : {
-                status: "personNeeded" as const,
-                reason: "npm deletes an organization only on its own page",
-                url: `https://www.npmjs.com/settings/${encodeURIComponent(id)}/members`,
-              },
-        ),
+      update: ({ id }) => Effect.succeed({ status: "ready" as const, resource: { id, name: id } }),
+      remove: ({ id }) =>
+        Effect.succeed({
+          status: "personNeeded" as const,
+          reason: "npm deletes an organization only on its own page",
+          url: `https://www.npmjs.com/settings/${encodeURIComponent(id)}/members`,
+        }),
     },
     package: {
-      create: (input) =>
-        Effect.succeed(
-          Option.isSome(input.maybeImmutableIds) ? pinnedName() : refused("npm packages and trusted publishers are configured only through packages.setup"),
-        ),
+      create: () => Effect.succeed(refused("npm packages and trusted publishers are configured only through packages.setup")),
       setup: (input) =>
         Effect.gen(function* () {
-          if (Option.isSome(input.maybeImmutableIds)) return pinnedName();
-          if (!isAllowedSetupHolder(input.caller.holder)) {
-            return refused("only the organization's deploy setup may set up a package");
-          }
           const { repository } = input;
           if (repository.provider !== "git-host" || repository.resourceType !== "repository") {
             return refused('packages.setup requires a "git-host" "repository" resource reference');
@@ -744,28 +713,22 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
             publishers: [{ repository: maybeRepoName.value, workflowFile, environment }],
           });
         }),
-      get: ({ id, token, caller, ctx, maybeImmutableIds }) =>
-        Effect.gen(function* () {
-          if (Option.isSome(maybeImmutableIds)) return { status: "missing" as const };
-          if (!isPackageName(id)) return { status: "missing" as const };
-          if (yield* isAnothers(ctx, caller.holder, id)) return { status: "missing" as const };
-          return yield* onNpm(
-            Effect.gen(function* () {
-              const npm = yield* NpmRegistry;
-              if (Option.isNone(yield* npm.maintainers(id))) return { status: "missing" as const };
-              const publishers = knownPublishers(yield* npm.listTrustedPublishers({ packageName: id, account: token }));
-              const access = yield* npm.access({ packageName: id, account: token });
-              return { status: "found" as const, resource: resourceOf({ name: id, access, publishers }) };
-            }),
-          );
-        }),
+      get: ({ id, token }) => {
+        if (!isPackageName(id)) return Effect.succeed({ status: "missing" as const });
+        return onNpm(
+          Effect.gen(function* () {
+            const npm = yield* NpmRegistry;
+            if (Option.isNone(yield* npm.maintainers(id))) return { status: "missing" as const };
+            const publishers = knownPublishers(yield* npm.listTrustedPublishers({ packageName: id, account: token }));
+            const access = yield* npm.access({ packageName: id, account: token });
+            return { status: "found" as const, resource: resourceOf({ name: id, access, publishers }) };
+          }),
+        );
+      },
       // npm lists packages by organization without their publishers, so those are read by `get`, one package at a time.
-      list: ({ parent, token, caller }) =>
+      list: ({ parent, token }) =>
         onNpm(
           Effect.gen(function* () {
-            if (!caller.holder.startsWith("account:") || caller.holder.length === "account:".length) {
-              return yield* Effect.fail(failure("only an account holder with a grant may list an npm scope"));
-            }
             if (!parent.scope.startsWith("@")) return yield* Effect.fail(failure("npm cannot list unscoped packages"));
             const organization = parent.scope.slice(1);
             if (!isOrganizationName(organization)) return yield* Effect.fail(failure("that isn't a name npm gives an organization"));
@@ -777,16 +740,13 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
         ),
       update: (input) =>
         Effect.gen(function* () {
-          const { id, changes, ctx, caller, token } = input;
-          if (Option.isSome(input.maybeImmutableIds)) return pinnedName();
+          const { id, changes, ctx, token } = input;
           if (!isPackageName(id)) return notAName(id);
           if (Option.isSome(Option.fromUndefinedOr(changes.publishers))) {
             return refused("trusted publishers are configured only through packages.setup");
           }
           const maybeRecord = yield* maybeFound(() => ctx.runQuery(internal.resource.packageRecord, { packageName: id }));
-          const maybeRepository = repositoryOf(caller.holder);
-          if (Option.isNone(maybeRecord) || Option.isNone(maybeRepository)) return { status: "missing" as const };
-          if (maybeRecord.value.codeRepositoryId !== maybeRepository.value) return notBoundHere(id);
+          if (Option.isNone(maybeRecord)) return { status: "missing" as const };
           const maybeAccess = Option.fromUndefinedOr(changes.access);
           if (Option.isSome(maybeAccess)) {
             const access = maybeAccess.value;
@@ -826,10 +786,8 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
       // Unpublishes every version. npm's policy decides whether the package can go, and a refusal is never retried here.
       remove: (call) =>
         Effect.gen(function* () {
-          const { id, ctx, caller, token, maybeImmutableIds } = call;
-          if (Option.isSome(maybeImmutableIds)) return pinnedName();
+          const { id, ctx, token } = call;
           if (!isPackageName(id)) return notAName(id);
-          if (yield* isAnothers(ctx, caller.holder, id)) return notBoundHere(id);
           // The package's claim keeps a removal from running beside its provisioning or another removal.
           const holder = crypto.randomUUID();
           const claimed = yield* run(() => ctx.runMutation(internal.resource.claim, { packageName: id, holder, expiresInMs: CLAIM_MS }));

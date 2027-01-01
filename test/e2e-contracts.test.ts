@@ -27,7 +27,6 @@ import { Approvals, asking, html, makePasskey, pageWith, withNpmSite, type Passk
  */
 
 const ORGANIZATION = "acme-org";
-const DEPLOY_SETUP_HOLDER = "organization:deploy-setup:550e8400-e29b-41d4-a716-446655440000";
 const REPO = { id: "4242", owner: "acme", name: "widget" };
 const REPO_REF = {
   provider: "git-host",
@@ -346,30 +345,6 @@ const connectViaBrowser = async (): Promise<string> => {
   return connected.connectionId;
 };
 
-const grantAll = async (connection: string) => {
-  await write("connection:allow", {
-    connection,
-    organization: ORGANIZATION,
-    holder: DEPLOY_SETUP_HOLDER,
-    grants: [{ resourceType: "package", instance: "*", permission: "administer" }],
-  });
-  await write("connection:allow", {
-    connection,
-    organization: ORGANIZATION,
-    holder: `repository:${REPO.id}`,
-    grants: [
-      { resourceType: "package", instance: "*", permission: "publish" },
-      { resourceType: "package", instance: "*", permission: "administer" },
-    ],
-  });
-  await write("connection:allow", {
-    connection,
-    organization: ORGANIZATION,
-    holder: "account:owner",
-    grants: [{ resourceType: "organization", instance: "*", permission: "read" }],
-  });
-};
-
 beforeAll(async () => {
   const keys = await generateKeyPair("RS256", { extractable: true });
   signingKey = keys.privateKey;
@@ -406,7 +381,6 @@ describe("integrated connect -> passkey setup -> 2FA writes -> issue -> disconne
     await withNpmSite(server.url.origin, async () => {
       const connection = await connectViaBrowser();
       await configureSigner();
-      await grantAll(connection);
 
       // Account starts SetupIncomplete until passkey setup is proven.
       expect(await read("connection:forOrganization", { organization: ORGANIZATION })).toMatchObject([
@@ -421,7 +395,7 @@ describe("integrated connect -> passkey setup -> 2FA writes -> issue -> disconne
       expect(
         await run("packages:setup", {
           connection,
-          caller: { holder: DEPLOY_SETUP_HOLDER, organization: ORGANIZATION },
+          organization: ORGANIZATION,
           id: "@acme/widget",
           repository: REPO_REF,
         }),
@@ -434,7 +408,7 @@ describe("integrated connect -> passkey setup -> 2FA writes -> issue -> disconne
       expect(
         await run("packages:update", {
           connection,
-          caller: { holder: `repository:${REPO.id}`, organization: ORGANIZATION },
+          organization: ORGANIZATION,
           id: "@acme/widget",
           changes: { access: "restricted" },
         }),
@@ -446,7 +420,7 @@ describe("integrated connect -> passkey setup -> 2FA writes -> issue -> disconne
       // Issue per-package OIDC publish token for the bound repository deploy job.
       const issued = await run("connection:issue", {
         connection,
-        caller: { holder: `repository:${REPO.id}`, organization: ORGANIZATION },
+        organization: ORGANIZATION,
         grant: { resourceType: "package", instance: "@acme/widget", permission: "publish" },
         job: { repository: REPO, environment: "latest", step: "deploy", idToken: await makeIdToken() },
       });
@@ -457,7 +431,7 @@ describe("integrated connect -> passkey setup -> 2FA writes -> issue -> disconne
       expect(
         await run("packages:remove", {
           connection,
-          caller: { holder: `repository:${REPO.id}`, organization: ORGANIZATION },
+          organization: ORGANIZATION,
           id: "@acme/widget",
         }),
       ).toEqual({ status: "removed" });
@@ -501,13 +475,12 @@ describe("granular token 403 refusal and legacy token handling", () => {
 
   test("returns actionable TRUST_REFUSED_TOKEN guidance when npm answers 403 on trust endpoints without expiring sign-in", async () => {
     const connection = await seedLegacyConnection(false);
-    await grantAll(connection);
     state.requirePasskey = false;
     state.trustForbidden403 = true;
 
     const answer = await run("packages:setup", {
       connection,
-      caller: { holder: DEPLOY_SETUP_HOLDER, organization: ORGANIZATION },
+      organization: ORGANIZATION,
       id: "@acme/existing",
       repository: REPO_REF,
     });
@@ -595,13 +568,12 @@ describe("Cloudflare challenge and WebAuthn rejection E2E fallback", () => {
     await withNpmSite(server.url.origin, async () => {
       const connection = await connectViaBrowser();
       await configureSigner();
-      await grantAll(connection);
 
       // Provision a package first without challenge so we can test update + remove under challenge too.
       expect(
         await run("packages:setup", {
           connection,
-          caller: { holder: DEPLOY_SETUP_HOLDER, organization: ORGANIZATION },
+          organization: ORGANIZATION,
           id: "@acme/target",
           repository: REPO_REF,
         }),
@@ -612,7 +584,7 @@ describe("Cloudflare challenge and WebAuthn rejection E2E fallback", () => {
       // New package setup falls back to passkeyApproval instead of crashing.
       const setupAnswer = await run("packages:setup", {
         connection,
-        caller: { holder: DEPLOY_SETUP_HOLDER, organization: ORGANIZATION },
+        organization: ORGANIZATION,
         id: "@acme/blocked",
         repository: REPO_REF,
       });
@@ -622,7 +594,7 @@ describe("Cloudflare challenge and WebAuthn rejection E2E fallback", () => {
       // Access update falls back to passkeyApproval.
       const updateAnswer = await run("packages:update", {
         connection,
-        caller: { holder: `repository:${REPO.id}`, organization: ORGANIZATION },
+        organization: ORGANIZATION,
         id: "@acme/target",
         changes: { access: "restricted" },
       });
@@ -631,7 +603,7 @@ describe("Cloudflare challenge and WebAuthn rejection E2E fallback", () => {
       // Remove falls back to personNeeded.
       const removeAnswer = await run("packages:remove", {
         connection,
-        caller: { holder: `repository:${REPO.id}`, organization: ORGANIZATION },
+        organization: ORGANIZATION,
         id: "@acme/target",
       });
       expect(removeAnswer).toMatchObject({ status: "personNeeded", url: expect.stringContaining("https://www.npmjs.com/auth/cli/") });
@@ -641,7 +613,6 @@ describe("Cloudflare challenge and WebAuthn rejection E2E fallback", () => {
   test("resumes a pending human passkeyApproval across packages:setup and packages:update once npm doneUrl approves", async () => {
     await withNpmSite(server.url.origin, async () => {
       const connection = await connectViaBrowser();
-      await grantAll(connection);
       // No org passkey signer configured -> human passkeyApproval path.
       let maybeOtpApproved = Option.none<string>();
       state.maybeDoneOverride = Option.some(() =>
@@ -655,7 +626,7 @@ describe("Cloudflare challenge and WebAuthn rejection E2E fallback", () => {
       expect(
         await run("packages:setup", {
           connection,
-          caller: { holder: DEPLOY_SETUP_HOLDER, organization: ORGANIZATION },
+          organization: ORGANIZATION,
           id: "@acme/human",
           repository: REPO_REF,
         }),
@@ -666,7 +637,7 @@ describe("Cloudflare challenge and WebAuthn rejection E2E fallback", () => {
       expect(
         await run("packages:setup", {
           connection,
-          caller: { holder: DEPLOY_SETUP_HOLDER, organization: ORGANIZATION },
+          organization: ORGANIZATION,
           id: "@acme/human",
           repository: REPO_REF,
         }),
@@ -679,7 +650,7 @@ describe("Cloudflare challenge and WebAuthn rejection E2E fallback", () => {
       expect(
         await run("packages:setup", {
           connection,
-          caller: { holder: DEPLOY_SETUP_HOLDER, organization: ORGANIZATION },
+          organization: ORGANIZATION,
           id: "@acme/human",
           repository: REPO_REF,
         }),
@@ -692,7 +663,7 @@ describe("Cloudflare challenge and WebAuthn rejection E2E fallback", () => {
       expect(
         await run("packages:update", {
           connection,
-          caller: { holder: `repository:${REPO.id}`, organization: ORGANIZATION },
+          organization: ORGANIZATION,
           id: "@acme/human",
           changes: { access: "restricted" },
         }),
@@ -703,7 +674,7 @@ describe("Cloudflare challenge and WebAuthn rejection E2E fallback", () => {
       expect(
         await run("packages:update", {
           connection,
-          caller: { holder: `repository:${REPO.id}`, organization: ORGANIZATION },
+          organization: ORGANIZATION,
           id: "@acme/human",
           changes: { access: "restricted" },
         }),
@@ -715,12 +686,11 @@ describe("Cloudflare challenge and WebAuthn rejection E2E fallback", () => {
 describe("HTTP error contracts, unpublish races, and organizations CRUD", () => {
   test("handles 409 revision conflict (keeps binding) and 404 delete race (returns missing and cleans up binding)", async () => {
     const connection = await connectViaBrowser();
-    await grantAll(connection);
     state.requirePasskey = false;
     expect(
       await run("packages:setup", {
         connection,
-        caller: { holder: DEPLOY_SETUP_HOLDER, organization: ORGANIZATION },
+        organization: ORGANIZATION,
         id: "@acme/existing",
         repository: REPO_REF,
       }),
@@ -731,7 +701,7 @@ describe("HTTP error contracts, unpublish races, and organizations CRUD", () => 
     expect(
       await run("packages:remove", {
         connection,
-        caller: { holder: `repository:${REPO.id}`, organization: ORGANIZATION },
+        organization: ORGANIZATION,
         id: "@acme/existing",
       }),
     ).toMatchObject({ status: "refused", reason: expect.stringContaining("409") });
@@ -742,7 +712,7 @@ describe("HTTP error contracts, unpublish races, and organizations CRUD", () => 
     expect(
       await run("packages:remove", {
         connection,
-        caller: { holder: `repository:${REPO.id}`, organization: ORGANIZATION },
+        organization: ORGANIZATION,
         id: "@acme/existing",
       }),
     ).toEqual({ status: "missing" });
@@ -751,12 +721,11 @@ describe("HTTP error contracts, unpublish races, and organizations CRUD", () => 
 
   test("truncates overlong registry error bodies to 300 chars and strips control characters", async () => {
     const connection = await connectViaBrowser();
-    await grantAll(connection);
     state.maybeErrorBodyOverride = Option.some(() => new Response(`bad\n\r\t\u0007${"x".repeat(400)}`, { status: 502 }));
     const answer = Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("refused"), reason: Schema.String }))(
       await run("organizations:get", {
         connection,
-        caller: { holder: "account:owner", organization: ORGANIZATION },
+        organization: ORGANIZATION,
         id: "acme",
       }),
     );
@@ -769,31 +738,29 @@ describe("HTTP error contracts, unpublish races, and organizations CRUD", () => 
 
   test("organizations resource supports get (200/404/401/invalid), create/remove personNeeded, update ready, and list refused", async () => {
     const connection = await connectViaBrowser();
-    await grantAll(connection);
-    const caller = { holder: "account:owner", organization: ORGANIZATION };
 
-    expect(await run("organizations:get", { connection, caller, id: "acme" })).toEqual({
+    expect(await run("organizations:get", { connection, organization: ORGANIZATION, id: "acme" })).toEqual({
       status: "found",
       resource: { id: "acme", name: "acme" },
     });
-    expect(await run("organizations:get", { connection, caller, id: "missing-org" })).toEqual({ status: "missing" });
-    expect(await run("organizations:create", { connection, caller, spec: { name: "new-org" } })).toMatchObject({
+    expect(await run("organizations:get", { connection, organization: ORGANIZATION, id: "missing-org" })).toEqual({ status: "missing" });
+    expect(await run("organizations:create", { connection, organization: ORGANIZATION, spec: { name: "new-org" } })).toMatchObject({
       status: "personNeeded",
       url: "https://www.npmjs.com/org/create",
     });
-    expect(await run("organizations:update", { connection, caller, id: "acme", changes: {} })).toEqual({
+    expect(await run("organizations:update", { connection, organization: ORGANIZATION, id: "acme", changes: {} })).toEqual({
       status: "ready",
       resource: { id: "acme", name: "acme" },
     });
-    expect(await run("organizations:remove", { connection, caller, id: "acme" })).toMatchObject({
+    expect(await run("organizations:remove", { connection, organization: ORGANIZATION, id: "acme" })).toMatchObject({
       status: "personNeeded",
       url: "https://www.npmjs.com/settings/acme/members",
     });
-    expect(await run("organizations:list", { connection, caller, parent: {} })).toMatchObject({ status: "refused" });
+    expect(await run("organizations:list", { connection, organization: ORGANIZATION, parent: {} })).toMatchObject({ status: "refused" });
 
     // 401 on organization lookup marks SignInExpired.
     state.maybeEveryAuthCall = Option.some(() => json({ error: "Unauthorized" }, 401));
-    expect(await run("organizations:get", { connection, caller, id: "acme" })).toMatchObject({ status: "refused" });
+    expect(await run("organizations:get", { connection, organization: ORGANIZATION, id: "acme" })).toMatchObject({ status: "refused" });
     expect(await read("connection:forOrganization", { organization: ORGANIZATION })).toMatchObject([{ connection, status: { _tag: "SignInExpired" } }]);
   });
 

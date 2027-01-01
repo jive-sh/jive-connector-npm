@@ -5,7 +5,7 @@ import { npmIdentity } from "../identity";
 import { env } from "./_generated/server";
 import { npmSystem, type NpmToken } from "./system";
 
-/** npm's connector: every function runs the grant check, then this component's npm code with the sealed token open. */
+/** npm's connector: every function checks organization, reach and enabled types, then runs this component's npm code with the sealed token open. */
 export const connector: ReturnType<typeof defineConnector<readonly [typeof packageRegistry], NpmToken>> = defineConnector({
   providers: [packageRegistry],
   connectionOptions: connectionOptionsOf(npmIdentity.signIn),

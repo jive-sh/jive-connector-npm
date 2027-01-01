@@ -22,7 +22,6 @@ import { asking, html, makePasskey, pageWith, withNpmSite, type Passkey } from "
 
 const ORGANIZATION = "acme-organization";
 const CREDENTIAL = "organization-passkey";
-const HOLDER = "account:owner";
 const PACKAGE = "@acme/site";
 
 type Answer = () => Response;
@@ -127,12 +126,6 @@ const connect = async (): Promise<string> => {
       blob: npmBlob({ token: "npm-session", endable: false, maybeSessionExpiresAt: Option.some(Date.now() + 60 * 60 * 1000), maybePasskeyId: Option.none() }),
     }),
   );
-  await write("connection:allow", {
-    connection: id,
-    organization: ORGANIZATION,
-    holder: HOLDER,
-    grants: ["publish", "administer"].map((permission) => ({ resourceType: "package", instance: "*", permission })),
-  });
   return id;
 };
 const giveSigner = async () => {
@@ -145,7 +138,7 @@ const listed = async (): Promise<unknown> => {
 };
 const complete = (id: string, organization = ORGANIZATION, step = "passkey") =>
   withNpmSite(server.url.origin, () => run("connection:completeSetupStep", { connection: id, organization, step }));
-const readPackage = (id: string) => run("packages:get", { connection: id, caller: { holder: HOLDER, organization: ORGANIZATION }, id: PACKAGE });
+const readPackage = (id: string) => run("packages:get", { connection: id, organization: ORGANIZATION, id: PACKAGE });
 
 const INCOMPLETE = { _tag: "SetupIncomplete", missing: ["passkey"] };
 
