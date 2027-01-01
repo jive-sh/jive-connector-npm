@@ -9,7 +9,7 @@ import { action, env, internalAction, type ActionCtx } from "./_generated/server
 import { npmRegistryLayer } from "./npm/impl";
 import { NpmRegistry } from "./npm/interface";
 import { passkeyAccepted, submitOrgPasskey, type SubmitOrgPasskeyResult } from "./npm/orgPasskey";
-import { npmRegistryUrl } from "./npm/registryUrl";
+import { registryUrlOf } from "./npm/registryUrl";
 import { beginWebLogin, endWebSession, pollWebApproval, pollWebLogin, webApprovalOf } from "./npm/webLogin";
 import { PLACEHOLDER_VERSION, placeholderDescription } from "./placeholder";
 import { trustSetupArgs, trustSetupReply, trustTarget, type TrustSetupReply, type TrustTarget } from "./trustState";
@@ -18,6 +18,8 @@ import type { Account } from "./validators";
 const TTL = 15 * 60_000;
 const POLL_MS = 2000;
 const LOGIN_POLL_MS = 5000;
+const npmRegistryUrl = (): string =>
+  Option.getOrThrowWith(registryUrlOf(Option.fromUndefinedOr(env.NPM_REGISTRY_URL)), () => new Error("The npm registry URL is unavailable."));
 const npm = <A, E>(effect: Effect.Effect<A, E, NpmRegistry>) => Effect.runPromise(Effect.provide(effect, npmRegistryLayer(npmRegistryUrl())));
 
 /** Where an approval session is, as it is sealed between calls. A session started by the version before reads the same. */
