@@ -1,5 +1,5 @@
 import { PASSKEY_STEP, passkeyAccepted, submitOrgPasskey, type SubmitOrgPasskeyResult } from "./npm/orgPasskey";
-import { npmRegistryUrl } from "./npm/registryUrl";
+import { registryUrlOf } from "./npm/registryUrl";
 import { endWebSession, pollWebApproval, webApprovalOf, type WebApprovalAnswer } from "./npm/webLogin";
 import { Array as Arr, Data, Effect, Option, Record, Schedule, pipe } from "effect";
 import {
@@ -20,7 +20,7 @@ import { PIPELINE_WORKFLOW_FILE } from "../oidc";
 import { internal } from "./_generated/api";
 import { env } from "./_generated/server";
 import { credentialFor, EVERY_RESOURCE_TYPE } from "./npm/credential";
-import { GITHUB_ACTIONS_JWKS_URL, githubKeySet, verifyIdToken } from "./npm/githubIdToken";
+import { githubKeySetFor, verifyIdToken } from "./npm/githubIdToken";
 import { npmRegistryLayer } from "./npm/impl";
 import { NpmRegistry, RegistryRequestFailed, type SecondFactorRequired, type WriteAnswer } from "./npm/interface";
 import { isOrganizationName, isPackageName, repositoryNameOf } from "./npm/names";
@@ -54,6 +54,9 @@ const RETRY_AFTER_SECONDS = 10;
 const CREATE_ORGANIZATION_URL = "https://www.npmjs.com/org/create";
 
 const failure = (message: string): SystemFailure => ({ _tag: "SystemFailure", message, maybeCode: Option.none() });
+
+const npmRegistryUrl = (): string =>
+  Option.getOrThrowWith(registryUrlOf(Option.fromUndefinedOr(env.NPM_REGISTRY_URL)), () => new Error("The npm registry URL is unavailable."));
 
 /** Runs a program against the configured registry. */
 const onRegistry = <A, E>(program: Effect.Effect<A, E, NpmRegistry>): Effect.Effect<A, E> => Effect.provide(program, npmRegistryLayer(npmRegistryUrl()));
@@ -633,7 +636,7 @@ export const npmSystem: ConnectorSystem<[typeof packageRegistry], NpmToken> = {
         verifyIdToken({
           idToken,
           expected: { repository: { owner: job.repository.owner, name: job.repository.name }, environment: maybeEnvironment.value },
-          keys: githubKeySet(Option.getOrElse(Option.fromUndefinedOr(env.GITHUB_ACTIONS_JWKS_URL), () => GITHUB_ACTIONS_JWKS_URL)),
+          keys: githubKeySetFor(Option.fromUndefinedOr(env.GITHUB_ACTIONS_JWKS_URL)),
         }),
         Effect.result,
       );

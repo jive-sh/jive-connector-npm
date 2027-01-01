@@ -4,8 +4,11 @@ import { npmBlob } from "../blob";
 import { api } from "./_generated/api";
 import { env } from "./_generated/server";
 import { connector } from "./connector";
-import { npmRegistryUrl } from "./npm/registryUrl";
+import { registryUrlOf } from "./npm/registryUrl";
 import { beginWebLogin, endWebSession, NPM_LOGIN_ORIGIN, pollWebLogin } from "./npm/webLogin";
+
+const npmRegistryUrl = (): string =>
+  Option.getOrThrowWith(registryUrlOf(Option.fromUndefinedOr(env.NPM_REGISTRY_URL)), () => new Error("The npm registry URL is unavailable."));
 
 const deviceSignIn = defineDeviceSignIn({
   system: "npm",

@@ -55,9 +55,19 @@ const deployClaims = (claims: unknown) =>
     return { ...job, repositoryName: maybeName.value };
   });
 
+/** Resolves an explicitly configured GitHub Actions JWKS URL, defaulting to `GITHUB_ACTIONS_JWKS_URL`. */
+export function githubActionsJwksUrlOf(maybeConfiguredUrl: Option.Option<string>): string {
+  return Option.getOrElse(maybeConfiguredUrl, () => GITHUB_ACTIONS_JWKS_URL);
+}
+
 /** GitHub's key set, with jose's caching and cooldown. A key set injected by tests replaces it. */
 export function githubKeySet(url: string): JWTVerifyGetKey {
   return createRemoteJWKSet(new URL(url));
+}
+
+/** GitHub's key set for `maybeJwksUrl` (or `GITHUB_ACTIONS_JWKS_URL`), with jose's caching and cooldown. */
+export function githubKeySetFor(maybeJwksUrl: Option.Option<string> = Option.none()): JWTVerifyGetKey {
+  return githubKeySet(githubActionsJwksUrlOf(maybeJwksUrl));
 }
 
 const signedNpmDeploy = ({ idToken, keys }: { readonly idToken: string; readonly keys: JWTVerifyGetKey }) =>
@@ -94,19 +104,30 @@ export function verifyIdToken(input: {
  * The npm-audience token must identify the same GitHub job and the same immutable owner and repository IDs.
  * The server uses these verified IDs to resolve the repository and this publisher context to provision it.
  */
-export function verifyNpmPublishJob(input: {
-  readonly verifiedJiveIdentity: unknown;
-  readonly idToken: string;
-  /** Keys to check the token with; none for GitHub's own. */
-  readonly maybeKeys: Option.Option<JWTVerifyGetKey>;
-}) {
+export function verifyNpmPublishJob(
+  input: {
+    readonly verifiedJiveIdentity: unknown;
+    readonly idToken: string;
+    /** Keys to check the token with; none to fetch from `maybeJwksUrl` (or `GITHUB_ACTIONS_JWKS_URL`). */
+    readonly maybeKeys: Option.Option<JWTVerifyGetKey>;
+  },
+  maybeJwksUrl: Option.Option<string> = Option.none(),
+) {
   return Effect.gen(function* () {
     yield* pipe(
       Schema.decodeUnknownEffect(JiveIssuer)(input.verifiedJiveIdentity),
       Effect.mapError(() => error("the server has no authenticated GitHub Actions identity")),
     );
     const jive = yield* deployClaims(input.verifiedJiveIdentity);
-    const npm = yield* signedNpmDeploy({ idToken: input.idToken, keys: Option.getOrElse(input.maybeKeys, () => githubKeySet(GITHUB_ACTIONS_JWKS_URL)) });
+    const keys = yield* Option.match(input.maybeKeys, {
+      onSome: (provided) => Effect.succeed(provided),
+      onNone: () =>
+        Effect.try({
+          try: () => githubKeySetFor(maybeJwksUrl),
+          catch: () => error("the configured GitHub Actions JWKS URL is invalid"),
+        }),
+    });
+    const npm = yield* signedNpmDeploy({ idToken: input.idToken, keys });
     if (
       npm.repository_id !== jive.repository_id ||
       npm.repository_owner_id !== jive.repository_owner_id ||
