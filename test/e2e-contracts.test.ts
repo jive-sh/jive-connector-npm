@@ -160,7 +160,7 @@ const serve = () =>
       }
       const maybeWebEnd = between(pathname, "/-/user/token/", "");
       if (request.method === "DELETE" && Option.isSome(maybeWebEnd)) {
-        if (request.headers.get("authorization") !== `Bearer ${decodeURIComponent(maybeWebEnd.value)}`) return json({ error: "Forbidden" }, 403);
+        if (!Option.contains(bearerOf(request), decodeURIComponent(maybeWebEnd.value))) return json({ error: "Forbidden" }, 403);
         state.endedWebSessions.push(decodeURIComponent(maybeWebEnd.value));
         return empty(204);
       }
@@ -200,7 +200,7 @@ const serve = () =>
 
       if (pathname === "/-/whoami") return json({ username: "acme-bot" });
       if (request.method === "GET" && pathname === "/-/org/acme/package") {
-        if (request.headers.get("authorization") !== `Bearer ${state.sessionToken}`) return json({ error: "Unauthorized" }, 401);
+        if (!Option.contains(maybeBearer, state.sessionToken)) return json({ error: "Unauthorized" }, 401);
         if (Option.isSome(state.maybeListOverride)) return state.maybeListOverride.value.respond();
         return json(Object.fromEntries([...state.packages.keys()].map((name) => [name, "write"])));
       }
