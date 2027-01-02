@@ -63,6 +63,10 @@ export type Unpublished =
  * not accepted.
  */
 export interface INpmRegistry {
+  /** Deprecates every release without a notice. Existing migration instructions are preserved. */
+  deprecate(
+    input: WriteAsAccount & { readonly message: string },
+  ): Effect.fn.Return<WriteAnswer<"deprecated" | "alreadyDeprecated" | "missing">, RegistryRequestFailed>;
   /**
    * Unpublishes every version of the package, as `npm unpublish <name> --force` does: it reads the package's document as
    * npm's primary holds it, for its revision, then deletes that revision. npm then blocks the name for 24 hours and never

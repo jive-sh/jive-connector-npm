@@ -37,6 +37,7 @@ const claims = { provider: "github" as const, repository: { owner: "acme", name:
 type Call = (npm: INpmRegistry, packageName: string) => Effect.fn.Return<unknown, RegistryRequestFailed>;
 /** Every call of the client that puts a package's name in a URL. */
 const calls: ReadonlyArray<{ readonly name: string; readonly call: Call }> = [
+  { name: "deprecate", call: (npm, packageName) => npm.deprecate({ packageName, ...acting, message: "Retired" }) },
   { name: "unpublish", call: (npm, packageName) => npm.unpublish({ packageName, ...acting }) },
   { name: "maintainers", call: (npm, packageName) => npm.maintainers(packageName) },
   {
