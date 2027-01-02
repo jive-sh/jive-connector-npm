@@ -103,23 +103,22 @@ const ExchangedToken = Schema.fromJsonString(
  */
 const NO_PUBLISHER_STATUSES: ReadonlyArray<number> = [401, 404];
 
-/**
- * The parts of a package's document that unpublishing reads, as npm's primary holds it (`?write=true`): the revision the
- * DELETE names, and npm's mark of a package unpublished before. npm keeps that package's document with no `versions`
- * and an object at `time.unpublished` (its answer for tinyphp-bootstrap, read 2026-12-10).
- */
-const WriteDocument = Schema.fromJsonString(
-  Schema.Struct({
-    _rev: Schema.NonEmptyString,
-    versions: Schema.OptionFromOptionalKey(Schema.Record(Schema.String, Schema.Unknown)),
-    time: Schema.OptionFromOptionalKey(Schema.Struct({ unpublished: Schema.OptionFromOptionalNullOr(Schema.Struct({})) })),
-  }),
-);
+/** The primary document carries the revision for PUT and DELETE. An unpublished stub can still have a revision. */
+const WriteDocument = Schema.Struct({
+  _rev: Schema.NonEmptyString,
+  versions: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
+  time: Schema.optionalKey(Schema.Struct({ unpublished: Schema.optionalKey(Schema.NullOr(Schema.Struct({}))) })),
+});
+const isWriteDocument = Schema.is(WriteDocument);
 
 function unpublishedBefore(document: typeof WriteDocument.Type): boolean {
-  const hasVersion = Option.exists(document.versions, (versions) => !Record.isEmptyRecord(versions));
-  return !hasVersion && Option.exists(document.time, ({ unpublished }) => Option.isSome(unpublished));
+  const hasVersion = Option.exists(Option.fromUndefinedOr(document.versions), (versions) => !Record.isEmptyRecord(versions));
+  return !hasVersion && Option.isSome(Option.fromNullishOr(document.time?.unpublished));
 }
+
+const Release = Schema.Struct({ name: Schema.String, version: Schema.NonEmptyString, deprecated: Schema.optionalKey(Schema.String) });
+const DeprecationDocument = Schema.Struct({ name: Schema.String, _id: Schema.optionalKey(Schema.String), versions: Schema.Record(Schema.String, Release) });
+const isDeprecationDocument = Schema.is(DeprecationDocument);
 
 /** A registry error's text, where npm-registry-fetch reads it for the message npm's CLI prints: `error`, then `message`. */
 const RegistryError = Schema.fromJsonString(
@@ -161,10 +160,9 @@ function npmWordsOf(answer: RegistryAnswer): Option.Option<string> {
  * How npm refuses an unpublish its policy doesn't allow: E405 whose error reads "You can no longer unpublish this
  * package.\nFailed criteria:\nhas dependent packages in the registry, has too many downloads\n\nPlease deprecate it
  * instead: ..." (https://github.com/npm/feedback/discussions/785#discussioncomment-4783088, 2023), and E400 with no
- * criteria before 2020 (https://github.com/npm/npm/issues/18505). Both were refusals of one version; npm's sentence, not
- * its status, says the refusal is its policy's.
+ * criteria before 2020 (https://github.com/npm/npm/issues/18505). Require both a known status and the policy sentence.
  */
-const POLICY_REFUSAL = "You can no longer unpublish this package";
+const POLICY_REFUSAL = /^You can no longer unpublish this package(?:$|\r?\n|\.(?:\s|$))/;
 const FAILED_CRITERIA = "Failed criteria:";
 /** npm names each failed condition in a short phrase; nothing else in the answer is passed on. */
 const CRITERION = /^[\x20-\x7e]{1,200}$/;
@@ -178,10 +176,10 @@ const encodeAccess = Schema.encodeSync(Schema.Struct({ access: Schema.OptionFrom
 
 /** The conditions npm names as failed when its unpublish policy keeps the package; none when the answer is anything else. */
 function policyRefusal(answer: RegistryAnswer): Option.Option<ReadonlyArray<string>> {
-  if (answer.status < 400 || answer.status >= 500) return Option.none();
+  if (answer.status !== 400 && answer.status !== 405) return Option.none();
   return pipe(
     registryErrorTextOf(answer),
-    Option.filter((text) => text.trimStart().startsWith(POLICY_REFUSAL)),
+    Option.filter((text) => POLICY_REFUSAL.test(text.trim())),
     Option.map((text) => {
       const start = text.indexOf(FAILED_CRITERIA);
       if (start < 0) return [];
@@ -201,6 +199,12 @@ interface RegistryAnswer {
   readonly status: number;
   readonly headers: Headers.Headers;
   readonly text: string;
+}
+
+/** An error body can echo authentication headers, even in a failed policy criterion. */
+function echoesCredentials(answer: RegistryAnswer, input: WriteAsAccount): boolean {
+  const text = Option.getOrElse(registryErrorTextOf(answer), () => answer.text);
+  return text.includes(input.account.token) || Option.exists(input.maybeOtp, (otp) => text.includes(otp));
 }
 
 /**
@@ -250,32 +254,85 @@ class NpmRegistryImpl implements INpmRegistry {
     private readonly registryUrl: string,
   ) {}
 
+  *deprecate(
+    input: WriteAsAccount & { readonly message: string },
+  ): Effect.fn.Return<WriteAnswer<"deprecated" | "alreadyDeprecated" | "missing">, RegistryRequestFailed> {
+    const operation = `deprecate ${input.packageName}`;
+    // npm interprets an empty message as a request to undo deprecation.
+    if (input.message.trim() === "") return yield* registryFailure(operation, "a deprecation message is required");
+    const url = yield* this.packageUrl(operation, input.packageName);
+    const read = yield* this.readForWrite({ operation, url, input });
+    if (read.status === "secondFactorRequired") return read;
+    const maybePackage = read.value;
+    if (Option.isNone(maybePackage)) return { status: "done", value: "missing" };
+
+    const document = maybePackage.value;
+    if (!isDeprecationDocument(document) || document.name !== input.packageName || ("_id" in document && document._id !== input.packageName))
+      return yield* registryFailure(operation, "npm did not return the requested package");
+    const current: typeof DeprecationDocument.Type["versions"] = document.versions;
+    const releases = Object.entries(current);
+    if (releases.length === 0 || releases.some(([version, release]) => release.name !== input.packageName || release.version !== version))
+      return yield* registryFailure(operation, "npm returned inconsistent releases");
+    // Keep existing notices, including release-specific migration instructions.
+    const needsNotice = (release: typeof Release.Type) => Option.getOrElse(Option.fromUndefinedOr(release.deprecated), () => "").trim() === "";
+    if (!releases.some(([, release]) => needsNotice(release))) return { status: "done", value: "alreadyDeprecated" };
+    const versions = Record.map(current, (release) => (needsNotice(release) ? { ...release, deprecated: input.message } : release));
+    const writing = `${operation} (PUT of its revision)`;
+    const request = yield* pipe(
+      HttpClientRequest.bodyJson(HttpClientRequest.put(url), { ...document, versions }),
+      Effect.mapError(() => registryFailure(writing, "could not encode the package document")),
+    );
+    const written = yield* this.sendWrite(writing, request, input);
+    if (written.status === "secondFactorRequired") return written;
+    if (written.value.status === 404) return { status: "done", value: "missing" };
+    if (!succeeded(written.value)) return yield* registryFailure(writing, `it answered ${written.value.status}`);
+    return { status: "done", value: "deprecated" };
+  }
+
   *unpublish(input: WriteAsAccount): Effect.fn.Return<WriteAnswer<Unpublished>, RegistryRequestFailed> {
     const operation = `unpublish ${input.packageName}`;
     const url = yield* this.packageUrl(operation, input.packageName);
-    // Either request can fail, so each failure names its own.
-    const reading = `${operation} (GET ?write=true, reading its revision)`;
+    const read = yield* this.readForWrite({ operation, url, input });
+    if (read.status === "secondFactorRequired") return read;
+    const maybePackage = read.value;
+    if (Option.isNone(maybePackage)) return { status: "done", value: { status: "missing" } };
     const deleting = `${operation} (DELETE of its revision)`;
-    // libnpmpublish's unpublish: both requests carry the account and, after npm's page, its one-time result.
+    const deleted = yield* this.sendWrite(deleting, HttpClientRequest.delete(`${url}/-rev/${encodeURIComponent(maybePackage.value._rev)}`), input);
+    if (deleted.status === "secondFactorRequired") return deleted;
+    if (succeeded(deleted.value)) return { status: "done", value: { status: "unpublished" } };
+    // Gone since the read: npm's CLI takes a 404 as unpublished too.
+    if (deleted.value.status === 404) return { status: "done", value: { status: "missing" } };
+    const echoed = echoesCredentials(deleted.value, input);
+    const maybeCriteria = policyRefusal(deleted.value);
+    if (Option.isSome(maybeCriteria)) return { status: "done", value: { status: "refusedByPolicy", criteria: echoed ? [] : maybeCriteria.value } };
+    if (echoed) return yield* registryFailure(deleting, `it answered ${deleted.value.status}`);
+    return yield* this.unexpected(deleting, deleted.value);
+  }
+
+  private *readForWrite(request: {
+    readonly operation: string;
+    readonly url: string;
+    readonly input: WriteAsAccount;
+  }): Effect.fn.Return<WriteAnswer<Option.Option<typeof WriteDocument.Type>>, RegistryRequestFailed> {
+    const { operation, url, input } = request;
+    const reading = `${operation} (GET ?write=true, reading its revision)`;
     const read = yield* this.sendWrite(
       reading,
       pipe(HttpClientRequest.get(`${url}?write=true`), HttpClientRequest.setHeader("accept", "application/json")),
       input,
     );
     if (read.status === "secondFactorRequired") return read;
-    if (read.value.status === 404) return { status: "done", value: { status: "missing" } };
-    if (read.value.status !== 200) return yield* this.unexpected(reading, read.value);
-    const document = yield* this.decode(reading, WriteDocument, read.value);
-    if (unpublishedBefore(document)) return { status: "done", value: { status: "missing" } };
-    // One DELETE of the current revision removes every version.
-    const deleted = yield* this.sendWrite(deleting, HttpClientRequest.delete(`${url}/-rev/${encodeURIComponent(document._rev)}`), input);
-    if (deleted.status === "secondFactorRequired") return deleted;
-    if (succeeded(deleted.value)) return { status: "done", value: { status: "unpublished" } };
-    // Gone since the read: npm's CLI takes a 404 as unpublished too.
-    if (deleted.value.status === 404) return { status: "done", value: { status: "missing" } };
-    const maybeCriteria = policyRefusal(deleted.value);
-    if (Option.isSome(maybeCriteria)) return { status: "done", value: { status: "refusedByPolicy", criteria: maybeCriteria.value } };
-    return yield* this.unexpected(deleting, deleted.value);
+    if (read.value.status === 404) return { status: "done", value: Option.none() };
+    if (read.value.status !== 200) {
+      if (echoesCredentials(read.value, input)) return yield* registryFailure(reading, `it answered ${read.value.status}`);
+      return yield* this.unexpected(reading, read.value);
+    }
+    // npm expects the full document back. Validate in place so unmodelled fields survive the PUT.
+    const maybeDocument = Schema.decodeUnknownOption(AnyJson)(read.value.text);
+    if (Option.isNone(maybeDocument) || !isWriteDocument(maybeDocument.value))
+      return yield* registryFailure(reading, "unexpected response: invalid package document");
+    const document = maybeDocument.value;
+    return { status: "done", value: unpublishedBefore(document) ? Option.none() : Option.some(document) };
   }
 
   *maintainers(packageName: string): Effect.fn.Return<Option.Option<ReadonlyArray<string>>, RegistryRequestFailed> {
