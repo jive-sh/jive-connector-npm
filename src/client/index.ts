@@ -15,3 +15,18 @@ export {
 export { NPM_AUDIENCE, PIPELINE_WORKFLOW_FILE } from "../oidc";
 export { verifyNpmPublishJob } from "../component/npm/githubIdToken";
 export { npmIdentity } from "../identity";
+export {
+  GITHUB_ACTIONS_OIDC_HOST,
+  MAX_WORKER_ALLOWED_HOSTS,
+  NPM_ALLOWED_HOSTS,
+  NPM_REGISTRY_HOST,
+  NPM_WEB_HOST,
+  NPM_WORKER_COMPATIBILITY_DATE,
+  NPM_WORKER_MANIFEST,
+  isAllowedNpmHost,
+  isAllowedNpmUrl,
+  isSafePublicHostname,
+  isValidAllowedHost,
+  matchesAllowedHost,
+  type NpmWorkerManifest,
+} from "../worker-manifest";
