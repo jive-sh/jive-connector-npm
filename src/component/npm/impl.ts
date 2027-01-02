@@ -113,7 +113,7 @@ const isWriteDocument = Schema.is(WriteDocument);
 
 function unpublishedBefore(document: typeof WriteDocument.Type): boolean {
   const hasVersion = Option.exists(Option.fromUndefinedOr(document.versions), (versions) => !Record.isEmptyRecord(versions));
-  return !hasVersion && Option.isSome(Option.fromNullishOr(document.time?.unpublished));
+  return !hasVersion && Option.exists(Option.fromUndefinedOr(document.time), (time) => Option.isSome(Option.fromNullishOr(time.unpublished)));
 }
 
 const Release = Schema.Struct({ name: Schema.String, version: Schema.NonEmptyString, deprecated: Schema.optionalKey(Schema.String) });
@@ -269,7 +269,7 @@ class NpmRegistryImpl implements INpmRegistry {
     const document = maybePackage.value;
     if (!isDeprecationDocument(document) || document.name !== input.packageName || ("_id" in document && document._id !== input.packageName))
       return yield* registryFailure(operation, "npm did not return the requested package");
-    const current: typeof DeprecationDocument.Type["versions"] = document.versions;
+    const current = document.versions;
     const releases = Object.entries(current);
     if (releases.length === 0 || releases.some(([version, release]) => release.name !== input.packageName || release.version !== version))
       return yield* registryFailure(operation, "npm returned inconsistent releases");
