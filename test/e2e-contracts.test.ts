@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { convexTest, type TestConvex } from "convex-test";
 import { makeFunctionReference } from "convex/server";
-import { Option, Schema } from "effect";
+import { Effect, Option, Schema } from "effect";
+import { DEFAULT_CONNECTION_OPTION_ID, runConnectorConformance, type ConformanceAccountKind, type ConnectorConformanceSpec } from "jive-abstract-connector";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { npmBlob } from "../src/blob";
 import * as connectionModule from "../src/component/connection";
@@ -56,6 +57,8 @@ interface PkgState {
 
 interface MockNpmState {
   loginPolls: number;
+  sessionToken: string;
+  maybeListOverride: Option.Option<{ readonly respond: () => Response; readonly expectedReason: string }>;
   packages: Map<string, PkgState>;
   orgs: Set<string>;
   requests: Array<string>;
@@ -74,6 +77,8 @@ interface MockNpmState {
 
 const freshState = (): MockNpmState => ({
   loginPolls: 0,
+  sessionToken: SESSION_TOKEN,
+  maybeListOverride: Option.none(),
   packages: new Map([
     [
       "@acme/existing",
@@ -115,8 +120,8 @@ const serve = () =>
     async fetch(request) {
       const url = new URL(request.url);
       const { pathname, origin, search } = url;
-      if (pathname === "/github-keys") return json({ keys: [jwk] });
       state.requests.push(`${request.method} ${pathname}${search}`);
+      if (pathname === "/github-keys") return json({ keys: [jwk] });
       const body = await request.text();
       const maybeOtp = headerOf(request, "npm-otp");
 
@@ -139,11 +144,12 @@ const serve = () =>
 
       // Browser device login endpoints
       if (request.method === "POST" && pathname === "/-/v1/login") {
+        state.loginPolls = 0;
         return json({ loginUrl: "https://www.npmjs.com/login?next=/login/cli/e2e", doneUrl: `${origin}/-/v1/done?sessionId=e2e` });
       }
       if (request.method === "GET" && pathname === "/-/v1/done" && url.searchParams.has("sessionId", "e2e")) {
         state.loginPolls += 1;
-        return state.loginPolls === 1 ? empty(202, { "retry-after": "5" }) : json({ token: SESSION_TOKEN });
+        return state.loginPolls === 1 ? empty(202, { "retry-after": "5" }) : json({ token: state.sessionToken });
       }
 
       // Token revocation endpoints
@@ -154,6 +160,7 @@ const serve = () =>
       }
       const maybeWebEnd = between(pathname, "/-/user/token/", "");
       if (request.method === "DELETE" && Option.isSome(maybeWebEnd)) {
+        if (!Option.contains(bearerOf(request), decodeURIComponent(maybeWebEnd.value))) return json({ error: "Forbidden" }, 403);
         state.endedWebSessions.push(decodeURIComponent(maybeWebEnd.value));
         return empty(204);
       }
@@ -186,12 +193,17 @@ const serve = () =>
       // Authenticated registry routes
       if (Option.isSome(state.maybeEveryAuthCall)) return state.maybeEveryAuthCall.value();
       const maybeBearer = bearerOf(request);
-      if (!Option.contains(maybeBearer, SESSION_TOKEN) && !Option.contains(maybeBearer, LEGACY_TOKEN)) {
+      if (!Option.contains(maybeBearer, state.sessionToken) && !Option.contains(maybeBearer, LEGACY_TOKEN)) {
         return json({ error: "Unauthorized" }, 401);
       }
       if (Option.isSome(state.maybeErrorBodyOverride)) return state.maybeErrorBodyOverride.value();
 
       if (pathname === "/-/whoami") return json({ username: "acme-bot" });
+      if (request.method === "GET" && pathname === "/-/org/acme/package") {
+        if (!Option.contains(maybeBearer, state.sessionToken)) return json({ error: "Unauthorized" }, 401);
+        if (Option.isSome(state.maybeListOverride)) return state.maybeListOverride.value.respond();
+        return json(Object.fromEntries([...state.packages.keys()].map((name) => [name, "write"])));
+      }
       if (pathname === "/-/user/acme-bot/package") {
         return json(Object.fromEntries([...state.packages.keys()].map((name) => [name, "write"])));
       }
@@ -373,6 +385,142 @@ beforeEach(async () => {
     "/convex/passkeyReference.ts": async () => passkeyReference,
     "/convex/resource.ts": async () => resource,
     "/convex/keys.ts": async () => passkey.functions,
+  });
+});
+
+type AccountCall = Parameters<ConformanceAccountKind["callProtectedResource"]>[0];
+
+const REPLACEMENT_TOKEN = "npm_replacement_session_e2e_token_789012";
+const LIST_REQUEST = "GET /-/org/acme/package";
+
+// Browser sign-in always connects the whole account. Use the component's connect action for a narrower reach.
+const connectScopedSession = async () => {
+  const answer = await run("connection:connect", {
+    organization: ORGANIZATION,
+    requested: EVERY_RESOURCE_TYPE,
+    reach: ["@acme"],
+    blob: npmBlob({
+      token: state.sessionToken,
+      endable: true,
+      maybeSessionExpiresAt: Option.some(Date.now() + NPM_SESSION_MINUTES * 60_000),
+      maybePasskeyId: Option.none(),
+    }),
+  });
+  return Schema.decodeUnknownSync(Schema.Struct({ status: Schema.Literal("connected"), connection: Schema.String }))(answer).connection;
+};
+
+const listPackages = (input: AccountCall, scope = "@acme") => run("packages:list", { ...input, parent: { scope } });
+
+const verifyPackageList = async (input: AccountCall) => {
+  const before = state.requests.length;
+  const reply = await listPackages(input);
+  expect(state.requests.slice(before)).toEqual([LIST_REQUEST]);
+  expect(reply).toMatchObject({ status: "listed", resources: [{ id: "@acme/existing", name: "@acme/existing" }] });
+  return reply;
+};
+
+const injectListReply = (respond: () => Response, expectedReason: string) => async () => {
+  state.maybeListOverride = Option.some({ respond, expectedReason });
+};
+
+const restoreList = async () => {
+  state.maybeListOverride = Option.none();
+};
+
+const storedConnections = () => t.run(({ db }) => db.query("connections").withIndex("by_creation_time").take(2));
+
+test.each([
+  { kind: "browser sign-in", connect: connectViaBrowser, maybeOutOfReachCall: Option.none() },
+  {
+    kind: "session restricted to @acme",
+    connect: connectScopedSession,
+    maybeOutOfReachCall: Option.some((input: AccountCall) => listPackages(input, "@other")),
+  },
+])("shared connector lifecycle for npm $kind", async ({ kind, connect, maybeOutOfReachCall }) => {
+  await withNpmSite(server.url.origin, async () => {
+    await configureSigner();
+    const spec: ConnectorConformanceSpec = {
+      backend: {
+        action: t.action.bind(t),
+        mutation: t.mutation.bind(t),
+        query: t.query.bind(t),
+        maybeStoredRows: Option.some(storedConnections),
+      },
+      httpCallCount: () => state.requests.length,
+      secrets: () => [SESSION_TOKEN, REPLACEMENT_TOKEN, "sessionId=e2e"],
+      accountKinds: [
+        {
+          kind,
+          method: DEFAULT_CONNECTION_OPTION_ID,
+          organization: ORGANIZATION,
+          otherOrganization: "other-org",
+          requested: EVERY_RESOURCE_TYPE,
+          connect,
+          maybeSetupStep: Option.some({
+            step: "passkey",
+            completeArgs: {},
+            prepareIncomplete: async () => {
+              state.requirePasskey = false;
+            },
+            prepareComplete: async () => {
+              expect(state.requests.map(decodeURIComponent)).toContain("GET /-/package/@acme/existing/trust");
+              expect(passkey.asked).toHaveLength(0);
+              state.requirePasskey = true;
+            },
+          }),
+          maybeOutOfReachCall,
+          callProtectedResource: async (input) => {
+            const before = state.requests.length;
+            const reply = await listPackages(input);
+            if (Option.isSome(state.maybeListOverride)) {
+              expect(state.requests.slice(before)).toEqual([LIST_REQUEST]);
+              expect(reply).toMatchObject({ status: "refused", reason: expect.stringContaining(state.maybeListOverride.value.expectedReason) });
+            }
+            return reply;
+          },
+          verifyAuthorizedCall: verifyPackageList,
+          maybeSecretLeakCheck: Option.some({
+            // A successful, schema-valid response must still be refused if a package name contains the bearer.
+            triggerLeak: injectListReply(() => json({ [`@acme/${SESSION_TOKEN}`]: "write" }), "can't be returned"),
+            restore: restoreList,
+          }),
+          maybeExpiryFlow: Option.some({
+            nonExpiryErrors: [
+              { name: "one-time password", status: 401, error: "This operation requires a one-time password." },
+              { name: "forbidden", status: 403, error: "Forbidden" },
+              { name: "rate limit", status: 429, error: "Too Many Requests" },
+              { name: "outage", status: 503, error: "Service Unavailable" },
+            ].map(({ name, status, error }) => ({
+              name,
+              trigger: injectListReply(() => json({ error }, status), String(status)),
+              restore: restoreList,
+            })),
+            triggerExpiry: injectListReply(() => json({ error: "Unauthorized" }, 401), "sign in again"),
+            restoreAfterExpiry: restoreList,
+            reconnect: async () => {
+              state.sessionToken = REPLACEMENT_TOKEN;
+              const connection = await connect();
+              expect(state.endedWebSessions).toEqual([SESSION_TOKEN]);
+              const accounts = await read("connection:forOrganization", { organization: ORGANIZATION });
+              expect(accounts).toMatchObject([{ connection, status: { _tag: "Connected" } }]);
+              expect(JSON.stringify(await storedConnections())).not.toContain(REPLACEMENT_TOKEN);
+              await verifyPackageList({ connection, organization: ORGANIZATION });
+              return connection;
+            },
+          }),
+          maybeVerifyDisconnected: Option.some(async () => {
+            expect(state.endedWebSessions).toEqual([SESSION_TOKEN, REPLACEMENT_TOKEN]);
+            expect(await storedConnections()).toEqual([]);
+          }),
+        },
+      ],
+    };
+    expect(await Effect.runPromise(runConnectorConformance(spec))).toEqual({
+      resourceTypesCount: 2,
+      schemaProviders: ["package-registry"],
+      verifiedAccountKinds: [kind],
+    });
+    expect(passkey.asked).toHaveLength(1);
   });
 });
 
